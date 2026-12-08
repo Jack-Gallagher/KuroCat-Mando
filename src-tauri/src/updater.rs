@@ -8,6 +8,8 @@ const OFFICIAL_API_LATEST: &str = "https://kurocat.org/releases/latest.json";
 const QIANYI_API_LATEST: &str = "https://qianyi.one/kurocat/releases/latest.json";
 const REPO_API_LATEST: &str = "https://api.github.com/repos/qianyiai/KuroCat/releases/latest";
 const REPO_RELEASES_PAGE: &str = "https://github.com/qianyiai/KuroCat/releases/latest";
+/// Disable upstream KuroCat auto-update polling & self-overwrite in this custom KuroCat Mando fork.
+const DISABLE_UPSTREAM_AUTO_UPDATE: bool = true;
 const FIRST_RUN_MARKER_FILE: &str = ".first-run-pending";
 
 const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 8;
@@ -1226,6 +1228,24 @@ fn fetch_latest_release_json() -> Result<String, String> {
 }
 
 pub fn check_latest_update() -> Result<UpdateInfo, String> {
+    if DISABLE_UPSTREAM_AUTO_UPDATE {
+        let info = UpdateInfo {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: CURRENT_VERSION.to_string(),
+            has_update: false,
+            release_url: "https://github.com/Jack-Gallagher/KuroCat-Mando".to_string(),
+            changelog_url: "https://github.com/Jack-Gallagher/KuroCat-Mando/commits/feat/mando-local".to_string(),
+            asset_name: None,
+            download_url: None,
+            asset_sha256: None,
+            asset_size: None,
+            install_kind: detect_install_kind().to_string(),
+            notes_summary: String::new(),
+            release_notes: Vec::new(),
+        };
+        store_cached_update_info(&info);
+        return Ok(info);
+    }
     let raw_json = fetch_latest_release_json()?;
     let rel: GhRelease = serde_json::from_str(&raw_json)
         .map_err(|e| format!("解析最新版本信息失败: {}", e))?;
@@ -1702,6 +1722,10 @@ fn sleep_interval_with_wake_detect(target_secs: u64) {
 }
 
 pub fn start_background_update_checker(app: AppHandle) {
+    if DISABLE_UPSTREAM_AUTO_UPDATE {
+        let _ = app;
+        return;
+    }
     std::thread::spawn(move || {
         // Gentle initial delay after launch so startup stays instant & quiet
         std::thread::sleep(std::time::Duration::from_secs(BG_UPDATE_INITIAL_DELAY_SECS));

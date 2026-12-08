@@ -70,6 +70,23 @@ function parseHexColor(hex: string | undefined, fallback: number): THREE.Color {
   }
 }
 
+type ArmEllipsoidCollider = {
+  kind: 'ellipsoid';
+  cx: number;
+  cy: number;
+  cz: number;
+  ax: [number, number, number];
+  ay: [number, number, number];
+  az: [number, number, number];
+};
+
+type ArmPointsCollider = {
+  kind: 'points';
+  pts: Array<[number, number, number]>;
+};
+
+type ArmCollider = ArmEllipsoidCollider | ArmPointsCollider;
+
 /**
  * Desktop Three.js adapter for Skin Plaza `kind: "procedural_3d"` characters.
  * Uses the exact unit-primitive geometry & mount hierarchy from Skin Plaza so models
@@ -127,7 +144,13 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   private readonly tmpVec = new THREE.Vector3();
   private readonly tmpDir = new THREE.Vector3();
   private readonly tmpPivot = new THREE.Vector3();
+  private readonly tmpArmPos = new THREE.Vector3();
+  private readonly tmpArmScale = new THREE.Vector3();
+  private readonly tmpArmMat = new THREE.Matrix4();
+  private readonly tmpWorldMat = new THREE.Matrix4();
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly leftColliders: ArmCollider[] = [];
+  private readonly rightColliders: ArmCollider[] = [];
   private readonly pbrKit: ProceduralPbrKit;
   private readonly grogu: GroguForceCompanion | null = null;
 
@@ -279,13 +302,52 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       if (mountKey === 'head' || mountKey === 'body') {
         maxHeadBodyY = Math.max(maxHeadBodyY, py + halfY);
       }
-      if (mountKey === 'leftArm' && pz > bestLeftZ) {
-        bestLeftZ = pz;
-        this.leftRestOffset.set(px - pivot[0], py - pivot[1], pz - pivot[2]);
-      }
-      if (mountKey === 'rightArm' && pz > bestRightZ) {
-        bestRightZ = pz;
-        this.rightRestOffset.set(px - pivot[0], py - pivot[1], pz - pivot[2]);
+      if (mountKey === 'leftArm' || mountKey === 'rightArm') {
+        const lx = px - pivot[0];
+        const ly = py - pivot[1];
+        const lz = pz - pivot[2];
+        if (mountKey === 'leftArm' && pz > bestLeftZ) {
+          bestLeftZ = pz;
+          this.leftRestOffset.set(lx, ly, lz);
+        }
+        if (mountKey === 'rightArm' && pz > bestRightZ) {
+          bestRightZ = pz;
+          this.rightRestOffset.set(lx, ly, lz);
+        }
+        // Record lower-arm colliders (gauntlet, wrist rocket, glove, hand guard) for exact zero-clipping surface contact
+        if (lz > 0.30) {
+          const targetList = mountKey === 'leftArm' ? this.leftColliders : this.rightColliders;
+          const rotQ = new THREE.Quaternion().setFromEuler(mesh.rotation);
+          if (prim.shape === 'sphere' || prim.shape === 'ellipsoid') {
+            const vx = new THREE.Vector3(sx, 0, 0).applyQuaternion(rotQ);
+            const vy = new THREE.Vector3(0, sy, 0).applyQuaternion(rotQ);
+            const vz = new THREE.Vector3(0, 0, sz).applyQuaternion(rotQ);
+            targetList.push({
+              kind: 'ellipsoid',
+              cx: lx,
+              cy: ly,
+              cz: lz,
+              ax: [vx.x, vx.y, vx.z],
+              ay: [vy.x, vy.y, vy.z],
+              az: [vz.x, vz.y, vz.z],
+            });
+          } else {
+            const hx = sx * 0.5;
+            const hy = sy * 0.5;
+            const hz = sz * 0.5;
+            const pts: Array<[number, number, number]> = [];
+            const v = new THREE.Vector3();
+            for (const sxSign of [-1, 1]) {
+              for (const sySign of [-1, 1]) {
+                for (const szSign of [-1, 1]) {
+                  v.set(sxSign * hx, sySign * hy, szSign * hz).applyQuaternion(rotQ);
+                  pts.push([lx + v.x, ly + v.y, lz + v.z]);
+                }
+              }
+            }
+            targetList.push({ kind: 'points', pts });
+          }
+        }
       }
     }
 
@@ -302,6 +364,49 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       mounts.body.add(this.grogu.bodyMount);
       this.root.add(this.grogu.vfxMount);
     }
+  }
+
+  /**
+   * Computes the exact lowest world-space Y coordinate across the rotated/scaled lower arm
+   * (glove ellipsoid + gauntlet/hand-plate corners) so hands kiss desk surfaces with 0 clipping and 0 gap.
+   */
+  private measureArmMinWorldY(
+    armPos: THREE.Vector3,
+    armQuat: THREE.Quaternion,
+    armScale: number,
+    colliders: readonly ArmCollider[],
+  ): number {
+    this.tmpArmScale.setScalar(armScale);
+    this.tmpArmMat.compose(armPos, armQuat, this.tmpArmScale);
+    this.tmpWorldMat.multiplyMatrices(this.mounts.body.matrixWorld, this.tmpArmMat);
+    const e = this.tmpWorldMat.elements;
+    // Row 1 of column-major 4x4 matrix maps arm-local (x, y, z, 1) -> world Y
+    const m10 = e[1];
+    const m11 = e[5];
+    const m12 = e[9];
+    const m13 = e[13];
+
+    let minY = Infinity;
+    for (let i = 0; i < colliders.length; i++) {
+      const c = colliders[i];
+      if (c.kind === 'ellipsoid') {
+        const centerY = m10 * c.cx + m11 * c.cy + m12 * c.cz + m13;
+        const dx = m10 * c.ax[0] + m11 * c.ax[1] + m12 * c.ax[2];
+        const dy = m10 * c.ay[0] + m11 * c.ay[1] + m12 * c.ay[2];
+        const dz = m10 * c.az[0] + m11 * c.az[1] + m12 * c.az[2];
+        const drop = Math.hypot(dx, dy, dz);
+        const y = centerY - drop;
+        if (y < minY) minY = y;
+      } else {
+        const pts = c.pts;
+        for (let j = 0; j < pts.length; j++) {
+          const p = pts[j];
+          const y = m10 * p[0] + m11 * p[1] + m12 * p[2] + m13;
+          if (y < minY) minY = y;
+        }
+      }
+    }
+    return minY;
   }
 
   public isReady(): boolean {
@@ -469,6 +574,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       restOffset: THREE.Vector3,
       restDir: THREE.Vector3,
       restLen: number,
+      colliders: readonly ArmCollider[],
       smoothedWorld: THREE.Vector3,
     ) => {
       const pivotArr = MOUNT_PIVOTS[mountKey];
@@ -480,24 +586,31 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         pawMode === 'privacy' ||
         pawDown ||
         kickActive;
+      const useSurfaceContact =
+        colliders.length > 0 && pawMode !== 'privacy' && pawMode !== 'gamepad';
 
       if (trackingDesk) {
         if ((pawMode === 'key' || (kickActive && pawMode === 'rest')) && hasKeyWorld) {
-          // Exact keycap surface target (bypassing catEngine3d's +0.22 pounce arc & +0.14 high hover)
+          // Exact keycap top surface coordinate (bypassing catEngine3d's cat-pounce arc & high hover)
           this.tmpWorld.copy(keyWorld);
           const pressingKey = pawDown || kickActive;
-          this.tmpWorld.y += pressingKey ? 0.072 : 0.118;
+          this.tmpWorld.y += pressingKey ? 0.001 : 0.042;
         } else {
           this.tmpWorld.copy(pawWorld);
           if (pawMode === 'mouse') {
-            // Sit gloved palm bottom (~0.112 below glove center) flush ON TOP of trackpad glass / mouse shell (zero clipping)
-            this.tmpWorld.y += pawDown ? 0.096 : 0.088;
+            if (pawWorld.y < 0.105) {
+              // Trackpad: mouseTopWorld sits +0.025 (sliding) / +0.005 (click) above exact glass surface (y=0.042)
+              this.tmpWorld.y -= pawDown ? 0.005 : 0.023;
+            } else {
+              // Desktop 3D mouse: mouseTopWorld sits on the mouse shell top
+              this.tmpWorld.y += pawDown ? -0.002 : 0.003;
+            }
           } else if (pawMode === 'key') {
-            this.tmpWorld.y += pawDown ? 0.068 : 0.005;
+            this.tmpWorld.y += pawDown ? 0.001 : -0.075;
           }
         }
       } else {
-        // Ready-to-type hover poised naturally just above the keyboard home row (in world space for seamless transitions)
+        // Ready-to-type idle hover: convert rest hand bottom into world space for seamless transitions
         const idleBob = Math.sin(this.breathPhase + (mountKey === 'leftArm' ? 0 : 0.7)) * 0.015;
         this.tmpWorld.set(
           pivotArr[0] + restOffset.x,
@@ -505,41 +618,65 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
           pivotArr[2] + restOffset.z + 0.04,
         );
         this.mounts.body.localToWorld(this.tmpWorld);
+        if (useSurfaceContact) {
+          this.tmpWorld.y = Math.max(0.145, this.tmpWorld.y - 0.105);
+        }
       }
 
       if (!this.armTargetsInitialized) {
         smoothedWorld.copy(this.tmpWorld);
       } else {
         const fastStrike = trackingDesk && pawMode !== 'mouse' && (pawDown || kickActive);
-        // pawWorld is already smoothly filtered in catEngine3d; track tightly during mouse/trackpad so hand stays glued to touch dots
         const mouseRate = this.mouseStance > 0.55 ? 90 : 32;
         const smoothRate = fastStrike ? 42 : pawMode === 'mouse' ? mouseRate : trackingDesk ? 24 : 11;
         smoothedWorld.lerp(this.tmpWorld, approach(smoothRate, dt));
       }
 
-      this.tmpDesired.copy(smoothedWorld);
-      this.mounts.body.worldToLocal(this.tmpDesired);
-
-      this.tmpVec.subVectors(this.tmpDesired, this.tmpPivot);
-      const dist = this.tmpVec.length();
       const armGroup = this.mounts[mountKey];
-      if (dist < 0.05) {
-        armGroup.position.copy(this.tmpPivot);
-        armGroup.quaternion.identity();
-        armGroup.scale.setScalar(1);
-        return;
+      const desiredBottomY = smoothedWorld.y;
+      let aimY = useSurfaceContact ? desiredBottomY + 0.11 : desiredBottomY;
+      let finalScale = 1;
+      const maxIters = useSurfaceContact ? 4 : 1;
+
+      for (let iter = 0; iter < maxIters; iter++) {
+        this.tmpDesired.set(smoothedWorld.x, aimY, smoothedWorld.z);
+        this.mounts.body.worldToLocal(this.tmpDesired);
+
+        this.tmpVec.subVectors(this.tmpDesired, this.tmpPivot);
+        const dist = this.tmpVec.length();
+        if (dist < 0.05) {
+          armGroup.position.copy(this.tmpPivot);
+          armGroup.quaternion.identity();
+          armGroup.scale.setScalar(1);
+          return;
+        }
+
+        this.tmpDir.copy(this.tmpVec).divideScalar(dist);
+        this.tmpQuat.setFromUnitVectors(restDir, this.tmpDir);
+
+        // Full bidirectional reach [0.72..1.26] so close back-edge trackpad/F-row keys NEVER overshoot
+        // and far front corners NEVER fall short!
+        finalScale = clampNum(dist / restLen, 0.72, 1.26);
+        const shoulderShift = clampNum(dist - finalScale * restLen, -0.10, 0.09);
+        this.tmpArmPos.copy(this.tmpPivot).addScaledVector(this.tmpDir, shoulderShift);
+
+        if (!useSurfaceContact) break;
+
+        const actualMinY = this.measureArmMinWorldY(
+          this.tmpArmPos,
+          this.tmpQuat,
+          finalScale,
+          colliders,
+        );
+        if (!Number.isFinite(actualMinY)) break;
+        const errY = desiredBottomY - actualMinY;
+        aimY += errY;
+        if (Math.abs(errY) < 0.0005) break;
       }
 
-      this.tmpDir.copy(this.tmpVec).divideScalar(dist);
-      this.tmpQuat.setFromUnitVectors(restDir, this.tmpDir);
-
-      // Keep shoulders firmly attached to torso while giving full reach down to keys & trackpad corners
-      const armScale = clampNum(dist / restLen, 0.92, 1.24);
-      const shoulderShift = clampNum(dist - armScale * restLen, -0.02, 0.09);
-
-      armGroup.position.copy(this.tmpPivot).addScaledVector(this.tmpDir, shoulderShift);
+      armGroup.position.copy(this.tmpArmPos);
       armGroup.quaternion.copy(this.tmpQuat);
-      armGroup.scale.setScalar(armScale);
+      armGroup.scale.setScalar(finalScale);
     };
 
     solveArm(
@@ -553,6 +690,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.leftRestOffset,
       this.leftRestDir,
       this.leftRestLen,
+      this.leftColliders,
       this.leftTargetWorld,
     );
     solveArm(
@@ -566,6 +704,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.rightRestOffset,
       this.rightRestDir,
       this.rightRestLen,
+      this.rightColliders,
       this.rightTargetWorld,
     );
     this.armTargetsInitialized = true;

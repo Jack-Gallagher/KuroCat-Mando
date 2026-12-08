@@ -6272,7 +6272,8 @@ export class KuroCatEngine3D {
 
     this.sSquash.kick(0.32 * impulseScale);
     this.sPitch.kick(0.75 * impulseScale);
-    this.activeCustomAdapter?.onKeyDown?.(keyWorld, paw.side, false);
+    const exactKeyWorld = this.desk.keyTopWorld(k.spec.id, this.tmpV2);
+    this.activeCustomAdapter?.onKeyDown?.(exactKeyWorld, paw.side, false);
     this.nameTag3d.onTypingImpulse(paw.side);
     if (this.showKeyBubbles) {
       this.spawnKeyPopup(k.spec.id, bubble, paw.side);

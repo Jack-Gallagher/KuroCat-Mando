@@ -157,6 +157,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   private armTargetsInitialized = false;
   private mouseStance = 0;
   private bodySlideX = 0;
+  private bodySlideZ = 0;
   private bodyLeanPitch = 0.03;
   private bodyYaw = 0;
   private headPitchSmooth = 0;
@@ -663,15 +664,47 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
 
     const activeTyping = leftTarget > 0.1 || rightTarget > 0.1 ? 1 : 0;
     this.mouseStance += ((isMousing ? 1 : 0) - this.mouseStance) * approach(isMousing ? 14 : 7.5, dt);
-    // Steady mouse stance so minor trackpad wiggles move only the arm; glide smoothly left only at far-left edge
+
+    // Measure how far forward / sideways any active pressed key is so Mando naturally leans
+    // forward to reach bottom-row keys (Z/X/C/V, Command, Option) with rigid 2-bone arms!
+    let activeKeyMaxZ = 0.95;
+    let activeKeyBiasX = 0;
+    let activeKeyCount = 0;
+    const leftKeyNow = !isMousing && (state.leftPawMode === 'key' || now < this.leftKickUntil) && this.hasLeftKeyWorld;
+    const rightKeyNow = (state.rightPawMode === 'key' || now < this.rightKickUntil) && this.hasRightKeyWorld;
+    if (leftKeyNow) {
+      activeKeyMaxZ = Math.max(activeKeyMaxZ, this.leftKeyWorld.z);
+      activeKeyBiasX += this.leftKeyWorld.x;
+      activeKeyCount += 1;
+    }
+    if (rightKeyNow) {
+      activeKeyMaxZ = Math.max(activeKeyMaxZ, this.rightKeyWorld.z);
+      activeKeyBiasX += this.rightKeyWorld.x;
+      activeKeyCount += 1;
+    }
+    const lowerRowReach = clampNum((activeKeyMaxZ - 1.12) / 0.36, 0, 1);
+
+    // Steady mouse stance so minor trackpad wiggles move only the arm; glide smoothly left only at far-left edge,
+    // or shift subtly toward left/right keys while typing so rigid arms reach every key cleanly
     const edgeFollow = isMousing ? clampNum((state.leftPawWorld.x + 1.15) * 0.48, -0.22, 0) : 0;
-    const targetSlideX = -0.36 * this.mouseStance + edgeFollow;
-    this.bodySlideX += (targetSlideX - this.bodySlideX) * approach(7.0, dt);
-    const targetLeanPitch = 0.03 + 0.08 * this.mouseStance + (activeTyping && !isMousing ? 0.06 : 0);
-    this.bodyLeanPitch += (targetLeanPitch - this.bodyLeanPitch) * approach(8.5, dt);
+    const keySlideX = !isMousing && activeKeyCount > 0
+      ? clampNum((activeKeyBiasX / activeKeyCount - 0.15) * 0.24, -0.18, 0.18)
+      : 0;
+    const targetSlideX = -0.36 * this.mouseStance + edgeFollow + keySlideX * (1 - this.mouseStance);
+    this.bodySlideX += (targetSlideX - this.bodySlideX) * approach(7.5, dt);
+
+    const targetSlideZ = lowerRowReach * 0.15;
+    this.bodySlideZ += (targetSlideZ - this.bodySlideZ) * approach(10, dt);
+
+    const targetLeanPitch =
+      0.03 +
+      0.08 * this.mouseStance +
+      (activeTyping ? 0.06 * (1 - this.mouseStance) : 0) +
+      lowerRowReach * 0.10;
+    this.bodyLeanPitch += (targetLeanPitch - this.bodyLeanPitch) * approach(9.5, dt);
     const targetBodyYaw = -0.14 * this.mouseStance + (this.leftTap - this.rightTap) * 0.035;
     this.bodyYaw += (targetBodyYaw - this.bodyYaw) * approach(9.5, dt);
-    this.charGroup.position.set(this.bodySlideX, hopY, this.deskOffsetZ);
+    this.charGroup.position.set(this.bodySlideX, hopY, this.deskOffsetZ + this.bodySlideZ);
     const ds = this.desktopScale;
     this.charGroup.scale.set(
       ds * (1 - breath * 0.5 + sq * 0.6 - scruffStretch * 0.45),

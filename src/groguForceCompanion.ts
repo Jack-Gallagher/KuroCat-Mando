@@ -43,6 +43,7 @@ export class GroguForceCompanion {
   private hasForceTarget = false;
   private forceHoldUntil = 0;
   private forcePulseStart = 0;
+  private exactKeyUntil = 0;
   private forceAmt = 0;
   private hoverPhase = 0;
   private earPhase = 0;
@@ -388,6 +389,9 @@ export class GroguForceCompanion {
     this.hasForceTarget = true;
     this.forcePulseStart = now;
     this.forceHoldUntil = now + 290;
+    // Preserve exact real keycap coordinate (e.g. Spacebar on viewer-facing bottom row)
+    // instead of letting catEngine3d's top-2-row clamped tailTargetWorld overwrite it!
+    this.exactKeyUntil = now + 750;
   }
 
   public isAnimating(): boolean {
@@ -409,7 +413,7 @@ export class GroguForceCompanion {
     }
 
     if (state.tailActive || state.tailReach > 0.12) {
-      if (state.tailTargetWorld.lengthSq() > 0.001) {
+      if (now >= this.exactKeyUntil && state.tailTargetWorld.lengthSq() > 0.001) {
         this.forceTargetWorld.copy(state.tailTargetWorld);
         this.hasForceTarget = true;
       }
@@ -420,8 +424,8 @@ export class GroguForceCompanion {
 
     const forceWanted =
       this.hasForceTarget && (state.tailActive || state.tailReach > 0.12 || now < this.forceHoldUntil) ? 1 : 0;
-    const rate = forceWanted > this.forceAmt ? 26 : 9;
-    this.forceAmt += (forceWanted - this.forceAmt) * Math.min(1, dt * rate);
+    const rate = forceWanted > this.forceAmt ? 24 : 9;
+    this.forceAmt += (forceWanted - this.forceAmt) * (1 - Math.exp(-rate * dt));
 
     const f = this.forceAmt;
 

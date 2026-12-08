@@ -108,16 +108,20 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   private readonly rightRestDir = new THREE.Vector3();
   private readonly leftRestLen: number;
   private readonly rightRestLen: number;
-  private readonly leftTargetLocal = new THREE.Vector3();
-  private readonly rightTargetLocal = new THREE.Vector3();
+  private readonly leftTargetWorld = new THREE.Vector3();
+  private readonly rightTargetWorld = new THREE.Vector3();
   private readonly leftKeyWorld = new THREE.Vector3();
   private readonly rightKeyWorld = new THREE.Vector3();
   private hasLeftKeyWorld = false;
   private hasRightKeyWorld = false;
   private armTargetsInitialized = false;
+  private mouseStance = 0;
   private bodySlideX = 0;
   private bodyLeanPitch = 0.03;
   private bodyYaw = 0;
+  private headPitchSmooth = 0;
+  private headYawSmooth = 0;
+  private headRollSmooth = 0;
   private readonly tmpWorld = new THREE.Vector3();
   private readonly tmpDesired = new THREE.Vector3();
   private readonly tmpVec = new THREE.Vector3();
@@ -316,6 +320,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.rightTap > 0.03 ||
       this.boopBounce > 0.03 ||
       this.thinkAmt > 0.02 ||
+      (this.mouseStance > 0.015 && this.mouseStance < 0.985) ||
       Boolean(this.grogu?.isAnimating())
     );
   }
@@ -380,8 +385,8 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         ? 1
         : 0;
 
-    const rise = Math.min(1, dt * 34);
-    const fall = Math.min(1, dt * 14);
+    const rise = approach(32, dt);
+    const fall = approach(13, dt);
     this.leftTap += (leftTarget - this.leftTap) * (leftTarget > this.leftTap ? rise : fall);
     this.rightTap += (rightTarget - this.rightTap) * (rightTarget > this.rightTap ? rise : fall);
 
@@ -402,14 +407,15 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       (state.petEnergy > 0.1 ? Math.abs(Math.sin(this.breathPhase * 2.2)) * 0.03 * state.petEnergy : 0);
 
     const activeTyping = leftTarget > 0.1 || rightTarget > 0.1 ? 1 : 0;
-    const targetSlideX = isMousing
-      ? clampNum((state.leftPawWorld.x + 0.72) * 0.65, -0.52, -0.26)
-      : 0;
-    this.bodySlideX += (targetSlideX - this.bodySlideX) * Math.min(1, dt * 11);
-    const targetLeanPitch = isMousing ? 0.11 : activeTyping ? 0.09 : 0.03;
-    this.bodyLeanPitch += (targetLeanPitch - this.bodyLeanPitch) * Math.min(1, dt * 11);
-    const targetBodyYaw = (isMousing ? -0.14 : 0) + (this.leftTap - this.rightTap) * 0.04;
-    this.bodyYaw += (targetBodyYaw - this.bodyYaw) * Math.min(1, dt * 12);
+    this.mouseStance += ((isMousing ? 1 : 0) - this.mouseStance) * approach(7.5, dt);
+    // Steady mouse stance so minor trackpad wiggles move only the arm without shaking Mando's torso
+    const edgeFollow = isMousing ? clampNum((state.leftPawWorld.x + 1.28) * 0.30, -0.14, 0) : 0;
+    const targetSlideX = -0.34 * this.mouseStance + edgeFollow;
+    this.bodySlideX += (targetSlideX - this.bodySlideX) * approach(6.5, dt);
+    const targetLeanPitch = 0.03 + 0.08 * this.mouseStance + (activeTyping && !isMousing ? 0.06 : 0);
+    this.bodyLeanPitch += (targetLeanPitch - this.bodyLeanPitch) * approach(8.5, dt);
+    const targetBodyYaw = -0.14 * this.mouseStance + (this.leftTap - this.rightTap) * 0.035;
+    this.bodyYaw += (targetBodyYaw - this.bodyYaw) * approach(9.5, dt);
     this.charGroup.position.set(this.bodySlideX, hopY, this.deskOffsetZ);
     const ds = this.desktopScale;
     this.charGroup.scale.set(
@@ -420,33 +426,36 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     this.charGroup.rotation.set(
       this.bodyLeanPitch,
       this.bodyYaw,
-      (this.rightTap - this.leftTap) * 0.035 + state.scruffSwing * 0.18 * Math.max(0.25, state.scruffAmt),
+      (this.rightTap - this.leftTap) * 0.032 + state.scruffSwing * 0.18 * Math.max(0.25, state.scruffAmt),
     );
 
-    // Head tracks cursor in full 2D (pitch + yaw + subtle roll) using YXZ neck order
-    // Helmeted/procedural characters have no moving pupils, so give vertical pitch clear amplitude
+    // Head tracks cursor in full 2D (pitch + yaw + subtle roll) using YXZ neck order + smooth exponential damping
     const head = this.mounts.head;
     head.position.set(
       MOUNT_PIVOTS.head[0],
       MOUNT_PIVOTS.head[1] + breath * 0.5 - state.sleepAmt * 0.04,
       MOUNT_PIVOTS.head[2],
     );
-    const headPitch =
+    const targetHeadPitch =
       clampNum(-state.lookY * 0.56, -0.58, 0.46) +
       state.sleepAmt * 0.26 +
-      (this.leftTap + this.rightTap) * 0.045 -
+      (this.leftTap + this.rightTap) * 0.04 -
       0.08 * ta;
-    const headYaw =
+    const targetHeadYaw =
       clampNum(state.lookX * 0.58, -0.62, 0.62) +
       (-0.10 + Math.sin(thinkPhase * 0.5) * 0.06) * ta;
-    const headRoll =
+    const targetHeadRoll =
       clampNum(state.lookX * 0.11, -0.14, 0.14) +
-      Math.sin(this.breathPhase * 0.5) * 0.035 +
-      (this.rightTap - this.leftTap) * 0.05 +
+      Math.sin(this.breathPhase * 0.5) * 0.032 +
+      (this.rightTap - this.leftTap) * 0.045 +
       (0.11 + Math.sin(thinkPhase) * 0.032) * ta;
-    head.rotation.set(headPitch, headYaw, headRoll, 'YXZ');
+    const headAlpha = approach(16, dt);
+    this.headPitchSmooth += (targetHeadPitch - this.headPitchSmooth) * headAlpha;
+    this.headYawSmooth += (targetHeadYaw - this.headYawSmooth) * headAlpha;
+    this.headRollSmooth += (targetHeadRoll - this.headRollSmooth) * headAlpha;
+    head.rotation.set(this.headPitchSmooth, this.headYawSmooth, this.headRollSmooth, 'YXZ');
 
-    // Update body world matrix once so we can convert real keycap/mouse world targets accurately
+    // Update body world matrix once so world <-> body-local conversions stay exact and jitter-free
     this.root.updateMatrixWorld(true);
 
     const solveArm = (
@@ -460,7 +469,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       restOffset: THREE.Vector3,
       restDir: THREE.Vector3,
       restLen: number,
-      smoothedLocal: THREE.Vector3,
+      smoothedWorld: THREE.Vector3,
     ) => {
       const pivotArr = MOUNT_PIVOTS[mountKey];
       this.tmpPivot.set(pivotArr[0], pivotArr[1], pivotArr[2]);
@@ -474,41 +483,42 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
 
       if (trackingDesk) {
         if ((pawMode === 'key' || (kickActive && pawMode === 'rest')) && hasKeyWorld) {
-          // Use the exact keycap world target directly (bypassing catEngine3d's +0.22 cat-pounce arc
-          // and +0.14 high hover) so Mando's gloved palm taps right onto the keycap surface!
+          // Exact keycap surface target (bypassing catEngine3d's +0.22 pounce arc & +0.14 high hover)
           this.tmpWorld.copy(keyWorld);
           const pressingKey = pawDown || kickActive;
-          this.tmpWorld.y += pressingKey ? 0.048 : 0.095;
+          this.tmpWorld.y += pressingKey ? 0.072 : 0.118;
         } else {
           this.tmpWorld.copy(pawWorld);
           if (pawMode === 'mouse') {
-            // Keep gloved palm skimming cleanly on the trackpad / mouse surface (zero floating air gap)
-            this.tmpWorld.y += pawDown ? 0.004 : 0.018;
+            // Sit gloved palm bottom (~0.112 below glove center) flush ON TOP of trackpad glass / mouse shell (zero clipping)
+            this.tmpWorld.y += pawDown ? 0.096 : 0.088;
           } else if (pawMode === 'key') {
-            this.tmpWorld.y += pawDown ? 0.035 : -0.025;
+            this.tmpWorld.y += pawDown ? 0.068 : 0.005;
           }
         }
-        this.tmpDesired.copy(this.tmpWorld);
-        this.mounts.body.worldToLocal(this.tmpDesired);
       } else {
-        // Ready-to-type hover poised naturally just above the keyboard home row
-        const idleBob = Math.sin(this.breathPhase + (mountKey === 'leftArm' ? 0 : 0.7)) * 0.016;
-        this.tmpDesired.set(
+        // Ready-to-type hover poised naturally just above the keyboard home row (in world space for seamless transitions)
+        const idleBob = Math.sin(this.breathPhase + (mountKey === 'leftArm' ? 0 : 0.7)) * 0.015;
+        this.tmpWorld.set(
           pivotArr[0] + restOffset.x,
-          pivotArr[1] + restOffset.y - 0.08 + idleBob,
+          pivotArr[1] + restOffset.y - 0.07 + idleBob,
           pivotArr[2] + restOffset.z + 0.04,
         );
+        this.mounts.body.localToWorld(this.tmpWorld);
       }
 
       if (!this.armTargetsInitialized) {
-        smoothedLocal.copy(this.tmpDesired);
+        smoothedWorld.copy(this.tmpWorld);
       } else {
-        const fastStrike = trackingDesk && (pawDown || kickActive);
-        const blend = Math.min(1, dt * (fastStrike ? 48 : trackingDesk ? 28 : 12));
-        smoothedLocal.lerp(this.tmpDesired, blend);
+        const fastStrike = trackingDesk && pawMode !== 'mouse' && (pawDown || kickActive);
+        const smoothRate = fastStrike ? 38 : pawMode === 'mouse' ? 18 : trackingDesk ? 22 : 11;
+        smoothedWorld.lerp(this.tmpWorld, approach(smoothRate, dt));
       }
 
-      this.tmpVec.subVectors(smoothedLocal, this.tmpPivot);
+      this.tmpDesired.copy(smoothedWorld);
+      this.mounts.body.worldToLocal(this.tmpDesired);
+
+      this.tmpVec.subVectors(this.tmpDesired, this.tmpPivot);
       const dist = this.tmpVec.length();
       const armGroup = this.mounts[mountKey];
       if (dist < 0.05) {
@@ -522,7 +532,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.tmpQuat.setFromUnitVectors(restDir, this.tmpDir);
 
       // Keep shoulders firmly attached to torso while giving full reach down to keys & trackpad corners
-      const armScale = clampNum(dist / restLen, 0.92, 1.22);
+      const armScale = clampNum(dist / restLen, 0.92, 1.24);
       const shoulderShift = clampNum(dist - armScale * restLen, -0.02, 0.09);
 
       armGroup.position.copy(this.tmpPivot).addScaledVector(this.tmpDir, shoulderShift);
@@ -541,7 +551,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.leftRestOffset,
       this.leftRestDir,
       this.leftRestLen,
-      this.leftTargetLocal,
+      this.leftTargetWorld,
     );
     solveArm(
       'rightArm',
@@ -554,7 +564,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.rightRestOffset,
       this.rightRestDir,
       this.rightRestLen,
-      this.rightTargetLocal,
+      this.rightTargetWorld,
     );
     this.armTargetsInitialized = true;
 

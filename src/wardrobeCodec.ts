@@ -134,7 +134,26 @@ async function hydrateOpenCharacterAssetsOffline(pkg: PlazaAdoptPackage, plazaBa
 export function normalizeAdoptPackage(raw: unknown, plazaBaseUrl = DEFAULT_PLAZA_BASE_URL): PlazaAdoptPackage | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
-  const skin = obj.skin as CatSkinConfig | undefined;
+  const hasRawProc3d =
+    Boolean(
+      obj.procedural3d &&
+        typeof obj.procedural3d === 'object' &&
+        Array.isArray((obj.procedural3d as { primitives?: unknown }).primitives) &&
+        ((obj.procedural3d as { primitives: unknown[] }).primitives.length > 0),
+    );
+  const rawSkin = obj.skin as CatSkinConfig | undefined;
+  const skin: CatSkinConfig | undefined =
+    rawSkin && typeof rawSkin === 'object' && rawSkin.furColor
+      ? rawSkin
+      : hasRawProc3d
+        ? {
+            id: String(obj.id || 'local-procedural-3d').trim(),
+            name: String(obj.title || obj.name || '本地 3D 角色').trim().slice(0, 32),
+            furColor: '#bcc6d0',
+            eyeColorTop: '#111419',
+            pattern: 'solid',
+          }
+        : undefined;
   if (!skin || typeof skin !== 'object' || !skin.furColor) return null;
   const meta = (obj.meta && typeof obj.meta === 'object' ? obj.meta : {}) as Record<string, unknown>;
   const shortCode = String(obj.shortCode || meta.shortCode || 'KC-CUSTOM').trim().toUpperCase();

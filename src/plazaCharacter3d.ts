@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import type { Character3DAdapter, Character3DFrameState } from './customCharacterTypes';
+import { GroguForceCompanion } from './groguForceCompanion';
+import { createProceduralPbrKit, type ProceduralPbrKit } from './pbrMaterialLibrary';
 import {
   createScopedAnimeLights,
   disposeGlbObject,
@@ -71,7 +73,8 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   public readonly id: string;
   public readonly root = new THREE.Group();
 
-  private readonly lights: ScopedAnimeLights;
+  private readonly lightsGroup = new THREE.Group();
+  private readonly studioLights: THREE.Light[] = [];
   private readonly charGroup = new THREE.Group();
   private readonly mounts: Record<ProceduralMount, THREE.Group>;
   private readonly geometries: THREE.BufferGeometry[] = [];
@@ -89,15 +92,70 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   private rightKickUntil = 0;
   private boopBounce = 0;
 
+  // Desktop proportion alignment & exact 3D hand-to-key targeting
+  private readonly desktopScale: number;
+  private readonly deskOffsetZ = 0.22;
+  private readonly leftRestOffset = new THREE.Vector3(0.08, -0.38, 0.68);
+  private readonly rightRestOffset = new THREE.Vector3(-0.08, -0.38, 0.68);
+  private readonly leftRestDir = new THREE.Vector3();
+  private readonly rightRestDir = new THREE.Vector3();
+  private readonly leftRestLen: number;
+  private readonly rightRestLen: number;
+  private readonly leftTargetLocal = new THREE.Vector3();
+  private readonly rightTargetLocal = new THREE.Vector3();
+  private readonly leftKeyWorld = new THREE.Vector3();
+  private readonly rightKeyWorld = new THREE.Vector3();
+  private hasLeftKeyWorld = false;
+  private hasRightKeyWorld = false;
+  private armTargetsInitialized = false;
+  private bodySlideX = 0;
+  private bodyLeanPitch = 0.03;
+  private bodyYaw = 0;
+  private readonly tmpWorld = new THREE.Vector3();
+  private readonly tmpDesired = new THREE.Vector3();
+  private readonly tmpVec = new THREE.Vector3();
+  private readonly tmpDir = new THREE.Vector3();
+  private readonly tmpPivot = new THREE.Vector3();
+  private readonly tmpQuat = new THREE.Quaternion();
+  private readonly pbrKit: ProceduralPbrKit;
+  private readonly grogu: GroguForceCompanion | null = null;
+
   constructor(id: string, spec: Procedural3DSpec) {
     this.id = id;
     this.root.name = `PlazaProcedural3D_${id}`;
     this.root.visible = false;
 
-    this.lights = createScopedAnimeLights(1.05);
-    this.lights.setEnabled(false);
-    this.root.add(this.lights.group);
+    // Photographic 3-point studio lighting (high-contrast metallic reflections, zero ambient washout)
+    const hemi = new THREE.HemisphereLight(0xdce8f8, 0x3b3532, 0.86);
+    hemi.position.set(0, 3.2, 0.4);
+    this.lightsGroup.add(hemi);
+    this.studioLights.push(hemi);
+
+    const key = new THREE.DirectionalLight(0xfff6ea, 1.55);
+    key.position.set(1.8, 2.9, 3.2);
+    key.target.position.set(0, 0.9, 0.1);
+    this.lightsGroup.add(key);
+    this.lightsGroup.add(key.target);
+    this.studioLights.push(key);
+
+    const fill = new THREE.DirectionalLight(0xbcd6f5, 0.65);
+    fill.position.set(-2.4, 1.6, 2.0);
+    fill.target.position.set(0, 0.9, 0.1);
+    this.lightsGroup.add(fill);
+    this.lightsGroup.add(fill.target);
+    this.studioLights.push(fill);
+
+    const rim = new THREE.DirectionalLight(0xd8eeff, 1.15);
+    rim.position.set(-1.4, 2.4, -3.0);
+    rim.target.position.set(0, 1.0, 0);
+    this.lightsGroup.add(rim);
+    this.lightsGroup.add(rim.target);
+    this.studioLights.push(rim);
+
+    this.lightsGroup.visible = false;
+    this.root.add(this.lightsGroup);
     this.root.add(this.charGroup);
+    this.pbrKit = createProceduralPbrKit();
 
     const mounts = {} as Record<ProceduralMount, THREE.Group>;
     (['body', 'head', 'leftArm', 'rightArm', 'tail', 'prop'] as ProceduralMount[]).forEach((m) => {
@@ -115,6 +173,10 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     this.mounts = mounts;
 
     const geoCache = new Map<ProceduralShape, THREE.BufferGeometry>();
+    let maxHeadBodyY = 1.65;
+    let bestLeftZ = -Infinity;
+    let bestRightZ = -Infinity;
+
     for (const prim of (spec.primitives || []).slice(0, 128)) {
       const mountKey: ProceduralMount =
         prim.mount && mounts[prim.mount] ? prim.mount : 'body';
@@ -126,25 +188,68 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         this.geometries.push(geo);
       }
       const color = parseHexColor(prim.color, 0xffd94a);
-      const emissive = prim.emissive
-        ? parseHexColor(prim.emissive, 0x000000)
-        : color.clone().multiplyScalar(0.16);
-      const mat = new THREE.MeshStandardMaterial({
-        color,
-        emissive,
-        emissiveIntensity: prim.emissive ? 0.85 : 0.32,
-        roughness: typeof prim.roughness === 'number' ? clampNum(prim.roughness, 0.05, 1) : 0.7,
-        metalness: 0.05,
-      });
+      const roughVal = typeof prim.roughness === 'number' ? clampNum(prim.roughness, 0.05, 1) : 0.7;
+      const lum = color.r * 0.299 + color.g * 0.587 + color.b * 0.114;
+
+      let mat: THREE.Material;
+      if (prim.emissive) {
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          emissive: parseHexColor(prim.emissive, 0x000000),
+          emissiveIntensity: 0.85,
+          roughness: roughVal,
+          metalness: 0.15,
+          envMap: this.pbrKit.envMap,
+          envMapIntensity: 0.6,
+        });
+      } else if (lum < 0.16 && roughVal <= 0.22) {
+        // Glossy obsidian glass (Mando T-visor)
+        mat = new THREE.MeshPhysicalMaterial({
+          color: 0x05070a,
+          roughness: 0.05,
+          metalness: 0.2,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.04,
+          envMap: this.pbrKit.envMap,
+          envMapIntensity: 1.9,
+        });
+      } else if (roughVal <= 0.45) {
+        // Authentic high-contrast forged Beskar chrome-steel & brass hardware (zero grainy noise!)
+        const steelColor = color.clone().multiplyScalar(0.84);
+        mat = new THREE.MeshStandardMaterial({
+          color: steelColor,
+          roughness: clampNum(roughVal, 0.18, 0.36),
+          metalness: roughVal <= 0.3 ? 0.88 : 0.74,
+          envMap: this.pbrKit.envMap,
+          envMapIntensity: 1.55,
+        });
+      } else if (roughVal >= 0.85) {
+        // Smooth matte woven cloak / cloth fabric
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          roughness: 0.94,
+          metalness: 0.0,
+          envMap: this.pbrKit.envMap,
+          envMapIntensity: 0.14,
+        });
+      } else {
+        // Smooth rich leather / flight suit / gloves / boots
+        mat = new THREE.MeshStandardMaterial({
+          color,
+          roughness: clampNum(roughVal, 0.64, 0.84),
+          metalness: 0.05,
+          envMap: this.pbrKit.envMap,
+          envMapIntensity: 0.3,
+        });
+      }
       this.materials.push(mat);
 
       const mesh = new THREE.Mesh(geo, mat);
       const pos = prim.pos || [0, 0, 0];
-      mesh.position.set(
-        (Number(pos[0]) || 0) - pivot[0],
-        (Number(pos[1]) || 0) - pivot[1],
-        (Number(pos[2]) || 0) - pivot[2],
-      );
+      const px = Number(pos[0]) || 0;
+      const py = Number(pos[1]) || 0;
+      const pz = Number(pos[2]) || 0;
+      mesh.position.set(px - pivot[0], py - pivot[1], pz - pivot[2]);
       if (prim.rot) {
         mesh.rotation.set(
           Number(prim.rot[0]) || 0,
@@ -153,12 +258,38 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         );
       }
       const sc = prim.scale || [0.3, 0.3, 0.3];
-      mesh.scale.set(
-        Math.max(0.01, Math.min(4, Number(sc[0]) || 0.3)),
-        Math.max(0.01, Math.min(4, Number(sc[1]) || 0.3)),
-        Math.max(0.01, Math.min(4, Number(sc[2]) || 0.3)),
-      );
+      const sx = Math.max(0.01, Math.min(4, Number(sc[0]) || 0.3));
+      const sy = Math.max(0.01, Math.min(4, Number(sc[1]) || 0.3));
+      const sz = Math.max(0.01, Math.min(4, Number(sc[2]) || 0.3));
+      mesh.scale.set(sx, sy, sz);
       mounts[mountKey].add(mesh);
+
+      const halfY = prim.shape === 'sphere' || prim.shape === 'ellipsoid' ? sy : sy * 0.5;
+      if (mountKey === 'head' || mountKey === 'body') {
+        maxHeadBodyY = Math.max(maxHeadBodyY, py + halfY);
+      }
+      if (mountKey === 'leftArm' && pz > bestLeftZ) {
+        bestLeftZ = pz;
+        this.leftRestOffset.set(px - pivot[0], py - pivot[1], pz - pivot[2]);
+      }
+      if (mountKey === 'rightArm' && pz > bestRightZ) {
+        bestRightZ = pz;
+        this.rightRestOffset.set(px - pivot[0], py - pivot[1], pz - pivot[2]);
+      }
+    }
+
+    // Match original KuroCat's bold seated silhouette presence (~2.14 local inside rootScale 0.90 -> ~1.93 world)
+    this.desktopScale = clampNum(2.14 / Math.max(1.2, maxHeadBodyY), 1.15, 1.32);
+    this.leftRestLen = Math.max(0.25, this.leftRestOffset.length());
+    this.rightRestLen = Math.max(0.25, this.rightRestOffset.length());
+    this.leftRestDir.copy(this.leftRestOffset).divideScalar(this.leftRestLen);
+    this.rightRestDir.copy(this.rightRestOffset).divideScalar(this.rightRestLen);
+
+    // Attach floating Hover-Pram Grogu Force companion for Mandalorian characters
+    if (id.toLowerCase().includes('mando')) {
+      this.grogu = new GroguForceCompanion(this.pbrKit);
+      mounts.body.add(this.grogu.bodyMount);
+      this.root.add(this.grogu.vfxMount);
     }
   }
 
@@ -169,17 +300,33 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
   public setVisible(visible: boolean): void {
     this.visible = visible && !this.disposed;
     this.root.visible = this.visible;
-    this.lights.setEnabled(this.visible);
+    this.lightsGroup.visible = this.visible;
   }
 
   public isAnimating(): boolean {
-    return this.leftTap > 0.03 || this.rightTap > 0.03 || this.boopBounce > 0.03;
+    return (
+      this.leftTap > 0.03 ||
+      this.rightTap > 0.03 ||
+      this.boopBounce > 0.03 ||
+      Boolean(this.grogu?.isAnimating())
+    );
   }
 
-  public onKeyDown(_worldTarget: THREE.Vector3, side: -1 | 1): void {
+  public onKeyDown(worldTarget: THREE.Vector3, side: -1 | 1, useTail = false): void {
+    if (useTail && this.grogu) {
+      this.grogu.onForceKey(worldTarget);
+      return;
+    }
     const now = performance.now();
-    if (side < 0) this.leftKickUntil = now + 135;
-    else this.rightKickUntil = now + 135;
+    if (side < 0) {
+      this.leftKickUntil = now + 135;
+      this.leftKeyWorld.copy(worldTarget);
+      this.hasLeftKeyWorld = true;
+    } else {
+      this.rightKickUntil = now + 135;
+      this.rightKeyWorld.copy(worldTarget);
+      this.hasRightKeyWorld = true;
+    }
   }
 
   public onTapZone(_zone: 'nose' | 'chin' | 'tail' | 'head' | 'body'): void {
@@ -230,44 +377,159 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       this.boopBounce * 0.06 +
       (state.petEnergy > 0.1 ? Math.abs(Math.sin(this.breathPhase * 2.2)) * 0.03 * state.petEnergy : 0);
 
-    this.charGroup.position.set(0, hopY, 0);
+    const activeTyping = leftTarget > 0.1 || rightTarget > 0.1 ? 1 : 0;
+    const isMousing = state.leftPawMode === 'mouse';
+    const targetSlideX = isMousing
+      ? clampNum((state.leftPawWorld.x + 0.72) * 0.65, -0.52, -0.26)
+      : 0;
+    this.bodySlideX += (targetSlideX - this.bodySlideX) * Math.min(1, dt * 11);
+    const targetLeanPitch = isMousing ? 0.11 : activeTyping ? 0.09 : 0.03;
+    this.bodyLeanPitch += (targetLeanPitch - this.bodyLeanPitch) * Math.min(1, dt * 11);
+    const targetBodyYaw = (isMousing ? -0.14 : 0) + (this.leftTap - this.rightTap) * 0.04;
+    this.bodyYaw += (targetBodyYaw - this.bodyYaw) * Math.min(1, dt * 12);
+    this.charGroup.position.set(this.bodySlideX, hopY, this.deskOffsetZ);
+    const ds = this.desktopScale;
     this.charGroup.scale.set(
-      1 - breath * 0.5 + sq * 0.6 - scruffStretch * 0.45,
-      1 + breath - sq + scruffStretch,
-      1 - breath * 0.5 + sq * 0.6 - scruffStretch * 0.45,
+      ds * (1 - breath * 0.5 + sq * 0.6 - scruffStretch * 0.45),
+      ds * (1 + breath - sq + scruffStretch),
+      ds * (1 - breath * 0.5 + sq * 0.6 - scruffStretch * 0.45),
     );
-    this.charGroup.rotation.z =
-      (this.rightTap - this.leftTap) * 0.045 + state.scruffSwing * 0.18 * Math.max(0.25, state.scruffAmt);
+    this.charGroup.rotation.set(
+      this.bodyLeanPitch,
+      this.bodyYaw,
+      (this.rightTap - this.leftTap) * 0.035 + state.scruffSwing * 0.18 * Math.max(0.25, state.scruffAmt),
+    );
 
-    // Head tracks cursor & nods in sleep/pet states
+    // Head tracks cursor in full 2D (pitch + yaw + subtle roll) using YXZ neck order
+    // Helmeted/procedural characters have no moving pupils, so give vertical pitch clear amplitude
     const head = this.mounts.head;
     head.position.set(
       MOUNT_PIVOTS.head[0],
       MOUNT_PIVOTS.head[1] + breath * 0.5 - state.sleepAmt * 0.04,
       MOUNT_PIVOTS.head[2],
     );
-    head.rotation.set(
-      clampNum(-state.lookY * 0.24, -0.35, 0.35) + state.sleepAmt * 0.24 + (this.leftTap + this.rightTap) * 0.045,
-      clampNum(state.lookX * 0.38, -0.5, 0.5),
-      Math.sin(this.breathPhase * 0.5) * 0.045 + (this.rightTap - this.leftTap) * 0.06,
-    );
+    const headPitch =
+      clampNum(-state.lookY * 0.56, -0.58, 0.46) +
+      state.sleepAmt * 0.26 +
+      (this.leftTap + this.rightTap) * 0.045;
+    const headYaw = clampNum(state.lookX * 0.58, -0.62, 0.62);
+    const headRoll =
+      clampNum(state.lookX * 0.11, -0.14, 0.14) +
+      Math.sin(this.breathPhase * 0.5) * 0.035 +
+      (this.rightTap - this.leftTap) * 0.05;
+    head.rotation.set(headPitch, headYaw, headRoll, 'YXZ');
 
-    // Arms reach forward & strike downward onto KuroCat's real 3D mechanical keyboard
-    const leftArm = this.mounts.leftArm;
-    leftArm.position.set(
-      MOUNT_PIVOTS.leftArm[0],
-      MOUNT_PIVOTS.leftArm[1] - this.leftTap * 0.15,
-      MOUNT_PIVOTS.leftArm[2] + this.leftTap * 0.14,
-    );
-    leftArm.rotation.set(0.08 + this.leftTap * 0.52, 0, -0.05 - this.leftTap * 0.12);
+    // Update body world matrix once so we can convert real keycap/mouse world targets accurately
+    this.root.updateMatrixWorld(true);
 
-    const rightArm = this.mounts.rightArm;
-    rightArm.position.set(
-      MOUNT_PIVOTS.rightArm[0],
-      MOUNT_PIVOTS.rightArm[1] - this.rightTap * 0.15,
-      MOUNT_PIVOTS.rightArm[2] + this.rightTap * 0.14,
+    const solveArm = (
+      mountKey: 'leftArm' | 'rightArm',
+      pawWorld: THREE.Vector3,
+      pawMode: Character3DFrameState['leftPawMode'],
+      pawDown: boolean,
+      kickActive: boolean,
+      keyWorld: THREE.Vector3,
+      hasKeyWorld: boolean,
+      restOffset: THREE.Vector3,
+      restDir: THREE.Vector3,
+      restLen: number,
+      smoothedLocal: THREE.Vector3,
+    ) => {
+      const pivotArr = MOUNT_PIVOTS[mountKey];
+      this.tmpPivot.set(pivotArr[0], pivotArr[1], pivotArr[2]);
+      const trackingDesk =
+        pawMode === 'key' ||
+        pawMode === 'mouse' ||
+        pawMode === 'gamepad' ||
+        pawMode === 'privacy' ||
+        pawDown ||
+        kickActive;
+
+      if (trackingDesk) {
+        if ((pawMode === 'key' || (kickActive && pawMode === 'rest')) && hasKeyWorld) {
+          // Use the exact keycap world target directly (bypassing catEngine3d's +0.22 cat-pounce arc
+          // and +0.14 high hover) so Mando's gloved palm taps right onto the keycap surface!
+          this.tmpWorld.copy(keyWorld);
+          const pressingKey = pawDown || kickActive;
+          this.tmpWorld.y += pressingKey ? 0.048 : 0.095;
+        } else {
+          this.tmpWorld.copy(pawWorld);
+          if (pawMode === 'mouse') {
+            // Keep gloved palm skimming cleanly on the trackpad / mouse surface (zero floating air gap)
+            this.tmpWorld.y += pawDown ? 0.004 : 0.018;
+          } else if (pawMode === 'key') {
+            this.tmpWorld.y += pawDown ? 0.035 : -0.025;
+          }
+        }
+        this.tmpDesired.copy(this.tmpWorld);
+        this.mounts.body.worldToLocal(this.tmpDesired);
+      } else {
+        // Ready-to-type hover poised naturally just above the keyboard home row
+        const idleBob = Math.sin(this.breathPhase + (mountKey === 'leftArm' ? 0 : 0.7)) * 0.016;
+        this.tmpDesired.set(
+          pivotArr[0] + restOffset.x,
+          pivotArr[1] + restOffset.y - 0.08 + idleBob,
+          pivotArr[2] + restOffset.z + 0.04,
+        );
+      }
+
+      if (!this.armTargetsInitialized) {
+        smoothedLocal.copy(this.tmpDesired);
+      } else {
+        const fastStrike = trackingDesk && (pawDown || kickActive);
+        const blend = Math.min(1, dt * (fastStrike ? 48 : trackingDesk ? 28 : 12));
+        smoothedLocal.lerp(this.tmpDesired, blend);
+      }
+
+      this.tmpVec.subVectors(smoothedLocal, this.tmpPivot);
+      const dist = this.tmpVec.length();
+      const armGroup = this.mounts[mountKey];
+      if (dist < 0.05) {
+        armGroup.position.copy(this.tmpPivot);
+        armGroup.quaternion.identity();
+        armGroup.scale.setScalar(1);
+        return;
+      }
+
+      this.tmpDir.copy(this.tmpVec).divideScalar(dist);
+      this.tmpQuat.setFromUnitVectors(restDir, this.tmpDir);
+
+      // Keep shoulders firmly attached to torso while giving full reach down to keys & trackpad corners
+      const armScale = clampNum(dist / restLen, 0.92, 1.22);
+      const shoulderShift = clampNum(dist - armScale * restLen, -0.02, 0.09);
+
+      armGroup.position.copy(this.tmpPivot).addScaledVector(this.tmpDir, shoulderShift);
+      armGroup.quaternion.copy(this.tmpQuat);
+      armGroup.scale.setScalar(armScale);
+    };
+
+    solveArm(
+      'leftArm',
+      state.leftPawWorld,
+      state.leftPawMode,
+      state.leftPawDown || state.mouseLeftDown || state.mouseRightDown,
+      now < this.leftKickUntil,
+      this.leftKeyWorld,
+      this.hasLeftKeyWorld,
+      this.leftRestOffset,
+      this.leftRestDir,
+      this.leftRestLen,
+      this.leftTargetLocal,
     );
-    rightArm.rotation.set(0.08 + this.rightTap * 0.52, 0, 0.05 + this.rightTap * 0.12);
+    solveArm(
+      'rightArm',
+      state.rightPawWorld,
+      state.rightPawMode,
+      state.rightPawDown,
+      now < this.rightKickUntil,
+      this.rightKeyWorld,
+      this.hasRightKeyWorld,
+      this.rightRestOffset,
+      this.rightRestDir,
+      this.rightRestLen,
+      this.rightTargetLocal,
+    );
+    this.armTargetsInitialized = true;
 
     // Tail wag
     const tail = this.mounts.tail;
@@ -280,6 +542,11 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       MOUNT_PIVOTS.prop[1] + Math.sin(this.breathPhase) * 0.018,
       MOUNT_PIVOTS.prop[2],
     );
+
+    // Floating Grogu companion + Force Push VFX onto tail-assist keys
+    if (this.grogu) {
+      this.grogu.update(state, dt, this.root, this.mounts.body);
+    }
   }
 
   public dispose(): void {
@@ -287,7 +554,11 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     this.disposed = true;
     this.visible = false;
     this.root.visible = false;
-    this.lights.dispose();
+    this.lightsGroup.visible = false;
+    this.grogu?.dispose();
+    this.pbrKit.dispose();
+    for (const l of this.studioLights) l.dispose();
+    this.studioLights.length = 0;
     for (const g of this.geometries) g.dispose();
     for (const m of this.materials) m.dispose();
     this.geometries.length = 0;

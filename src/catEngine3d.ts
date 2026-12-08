@@ -2022,9 +2022,11 @@ export class KuroCatEngine3D {
       });
     }
     this.renderer = createResilientWebGLRenderer(canvas);
-    this.renderer.setPixelRatio(Math.min(1.25, window.devicePixelRatio || 1));
+    this.renderer.setPixelRatio(Math.min(2.0, window.devicePixelRatio || 1));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.04;
     this.renderer.localClippingEnabled = true;
 
     this.camera = new THREE.PerspectiveCamera(22, 1.35, 0.1, 100);
@@ -3784,7 +3786,7 @@ export class KuroCatEngine3D {
     this.stageViewActive = stageViewActive;
     // Cap expanded full-monitor handover stage at 1.0 DPR (-56% 4x MSAA SwapChain GPU Commit)
     // and seated HiDPI desk at 1.25 DPR (-31% permanent WebGL MSAA backbuffer while staying 1:1 on 125% Windows).
-    const targetDpr = stageViewActive ? 1.0 : Math.min(1.25, window.devicePixelRatio || 1);
+    const targetDpr = stageViewActive ? 1.0 : Math.min(2.0, window.devicePixelRatio || 1);
     const dprChanged = Math.abs(this.renderer.getPixelRatio() - targetDpr) > 1e-3;
     if (dprChanged) this.renderer.setPixelRatio(targetDpr);
     this.renderer.getSize(this.viewportSize);

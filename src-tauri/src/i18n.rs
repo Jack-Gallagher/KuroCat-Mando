@@ -128,14 +128,6 @@ pub fn detect_system_locale() -> &'static str {
         }
     }
 
-    for env_key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(env_key) {
-            if !val.trim().is_empty() && !val.eq_ignore_ascii_case("C") && !val.eq_ignore_ascii_case("POSIX") {
-                return resolve_locale_tag(&val);
-            }
-        }
-    }
-
     #[cfg(target_os = "macos")]
     {
         if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
@@ -147,6 +139,14 @@ pub fn detect_system_locale() -> &'static str {
                 if !tag.trim().is_empty() {
                     return resolve_locale_tag(&tag);
                 }
+            }
+        }
+    }
+
+    for env_key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if !val.trim().is_empty() && !val.eq_ignore_ascii_case("C") && !val.eq_ignore_ascii_case("POSIX") {
+                return resolve_locale_tag(&val);
             }
         }
     }

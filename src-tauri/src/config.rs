@@ -449,7 +449,7 @@ pub fn normalize_gamepad_mode(raw: &str) -> String {
 }
 
 pub fn default_eye_gaze_mode() -> String {
-    "screen".to_string()
+    "window".to_string()
 }
 
 pub fn normalize_eye_gaze_mode(raw: &str) -> String {
@@ -513,7 +513,7 @@ pub fn normalize_fps_cap(raw: u16) -> u16 {
 }
 
 pub fn default_language() -> String {
-    "auto".to_string()
+    "zh-CN".to_string()
 }
 
 pub fn default_treat_flavor() -> String {
@@ -788,7 +788,7 @@ pub fn app_data_dir() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."));
         home.join("Library")
             .join("Application Support")
-            .join("kuro-cat-pet")
+            .join("kuro-cat-mando")
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
@@ -936,7 +936,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
 pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     let home = std::env::var("HOME").map_err(|e| e.to_string())?;
     let agents_dir = PathBuf::from(home).join("Library").join("LaunchAgents");
-    let plist_path = agents_dir.join("com.kurocat.pet.plist");
+    let plist_path = agents_dir.join("com.kurocat.mando.plist");
 
     if enabled {
         fs::create_dir_all(&agents_dir).map_err(|e| e.to_string())?;
@@ -950,7 +950,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.kurocat.pet</string>
+    <string>com.kurocat.mando</string>
     <key>ProgramArguments</key>
     <array>
         <string>{}</string>

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "KuroCat",
+  "productName": "KuroCat Mando",
   "version": "5.2.1",
-  "identifier": "com.kurocat.pet",
+  "identifier": "com.kurocat.mando",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "KuroCat",
+        "title": "KuroCat Mando",
         "width": 420,
         "height": 440,
         "resizable": false,

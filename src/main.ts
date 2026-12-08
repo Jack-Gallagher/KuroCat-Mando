@@ -71,6 +71,7 @@ import {
   type WardrobeState,
 } from './wardrobeTypes';
 import { resolveAdoptCode } from './wardrobeCodec';
+import { seedLocalMandoIfNeeded } from './localMandoPresets';
 import type { PlazaCharacter3DInput } from './plazaCharacter3d';
 import type { DesktopFishingController } from './fishingDesktop';
 import type { DesktopFishingController2D } from './fishingDesktop2d';
@@ -3917,6 +3918,24 @@ async function bootstrap(): Promise<void> {
     ]);
     wardrobeState = loadedWardrobe;
     settings = loadedSettings;
+    let effectiveCats = loadedCats;
+    const seededWardrobe = await seedLocalMandoIfNeeded(wardrobeState, invoke);
+    if (seededWardrobe) {
+      wardrobeState = seededWardrobe;
+      const [refreshedSettings, refreshedCats] = await Promise.all([
+        invoke<AppSettings>('get_settings').catch(() => settings),
+        invoke<CatSkinConfig[]>('get_cats').catch(() => effectiveCats),
+      ]);
+      const patchedMandoSettings: AppSettings = {
+        ...refreshedSettings,
+        eyeGazeMode: 'window',
+        language: refreshedSettings.language && refreshedSettings.language !== 'auto' ? refreshedSettings.language : 'zh-CN',
+      };
+      settings = await invoke<AppSettings>('update_settings', { patch: patchedMandoSettings }).catch(
+        () => patchedMandoSettings,
+      );
+      effectiveCats = refreshedCats;
+    }
     adminStatus = loadedAdmin;
     lastKnownLockState = settings.clickThroughLocked;
     const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
@@ -3925,8 +3944,8 @@ async function bootstrap(): Promise<void> {
           c.builtin === false ||
           (c.id !== 'silver-shaded' && c.id !== 'maodie' && c.id !== 'banana-cat' && c.id !== 'doge'),
       );
-    if (Array.isArray(loadedCats) && loadedCats.length > 0) {
-      catList = filterRemovedBuiltins(loadedCats);
+    if (Array.isArray(effectiveCats) && effectiveCats.length > 0) {
+      catList = filterRemovedBuiltins(effectiveCats);
     }
     if (loadedVer) {
       appVersion = loadedVer;

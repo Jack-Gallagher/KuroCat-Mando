@@ -1,4 +1,5 @@
 import { cloneWardrobeData, type PlazaAdoptPackage } from './wardrobeTypes';
+import { findLocalCustomPreset } from './localMandoPresets';
 
 /**
  * Offline fallback catalog for the official Skin Plaza preset cats,
@@ -297,6 +298,9 @@ export const PLAZA_SEED_PRESETS: readonly PlazaAdoptPackage[] = [
 ];
 
 export function findOfflinePlazaPreset(code: string): PlazaAdoptPackage | null {
+  const localHit = findLocalCustomPreset(code);
+  if (localHit) return localHit;
+
   const upper = code.trim().toUpperCase();
   const explicitMode: '2d' | '3d' | null = upper.startsWith('KC2D-')
     ? '2d'

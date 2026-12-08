@@ -407,7 +407,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       (state.petEnergy > 0.1 ? Math.abs(Math.sin(this.breathPhase * 2.2)) * 0.03 * state.petEnergy : 0);
 
     const activeTyping = leftTarget > 0.1 || rightTarget > 0.1 ? 1 : 0;
-    this.mouseStance += ((isMousing ? 1 : 0) - this.mouseStance) * approach(7.5, dt);
+    this.mouseStance += ((isMousing ? 1 : 0) - this.mouseStance) * approach(isMousing ? 14 : 7.5, dt);
     // Steady mouse stance so minor trackpad wiggles move only the arm without shaking Mando's torso
     const edgeFollow = isMousing ? clampNum((state.leftPawWorld.x + 1.28) * 0.30, -0.14, 0) : 0;
     const targetSlideX = -0.34 * this.mouseStance + edgeFollow;
@@ -511,7 +511,9 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         smoothedWorld.copy(this.tmpWorld);
       } else {
         const fastStrike = trackingDesk && pawMode !== 'mouse' && (pawDown || kickActive);
-        const smoothRate = fastStrike ? 38 : pawMode === 'mouse' ? 18 : trackingDesk ? 22 : 11;
+        // pawWorld is already smoothly filtered in catEngine3d; track tightly during mouse/trackpad so hand stays glued to touch dots
+        const mouseRate = this.mouseStance > 0.55 ? 90 : 32;
+        const smoothRate = fastStrike ? 42 : pawMode === 'mouse' ? mouseRate : trackingDesk ? 24 : 11;
         smoothedWorld.lerp(this.tmpWorld, approach(smoothRate, dt));
       }
 

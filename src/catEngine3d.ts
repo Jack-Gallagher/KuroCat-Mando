@@ -9356,7 +9356,14 @@ export class KuroCatEngine3D {
 
       if (activeForMouse) {
         const mt = this.desk.mouseTopWorld(this.tmpV1);
-        paw.pos.copy(paw.spring.step(mt, dt));
+        if (this.desk.pad.enabled) {
+          // Track live trackpad touch dots tightly with single-stage exponential smoothing (zero spring chase lag)
+          paw.pos.lerp(mt, approach(42, dt));
+          paw.spring.x.copy(paw.pos);
+          paw.spring.v.set(0, 0, 0);
+        } else {
+          paw.pos.copy(paw.spring.step(mt, dt));
+        }
         paw.last.copy(paw.pos);
         return;
       }

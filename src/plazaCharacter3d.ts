@@ -141,7 +141,7 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
 
   // Desktop proportion alignment & exact 3D hand-to-key targeting
   private readonly desktopScale: number;
-  private readonly deskOffsetZ = 0.22;
+  private readonly deskOffsetZ = 0.28;
   private readonly leftRestOffset = new THREE.Vector3(0.08, -0.38, 0.68);
   private readonly rightRestOffset = new THREE.Vector3(-0.08, -0.38, 0.68);
   private readonly leftRestDir = new THREE.Vector3();
@@ -442,14 +442,11 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     const l2Raw = fVecRaw.length();
     if (l1Raw < 0.15 || l2Raw < 0.15) return null;
 
-    // Slightly lengthen rigid upper-arm sleeve & forearm gauntlet ONCE so rigid 2-bone reach (L1 + L2 = 1.00)
-    // covers the entire keyboard and all 4 trackpad corners with natural elbow bend and ZERO dynamic scaling!
-    const targetL1 = Math.max(l1Raw, 0.51);
-    const targetL2 = Math.max(l2Raw, 0.49);
-    const uScale = targetL1 / l1Raw;
-    const fScale = targetL2 / l2Raw;
-    const eRest = eRaw.clone().multiplyScalar(uScale);
-    const handShift = fVecRaw.clone().multiplyScalar(fScale - 1);
+    // Keep 100% original cute Q-chibi upper-arm & forearm proportions (ZERO artificial lengthening!)
+    // Reach to far corners & lower rows is handled naturally by torso lean + smooth desk positioning.
+    const targetL1 = l1Raw;
+    const targetL2 = l2Raw;
+    const eRest = eRaw.clone();
 
     const shoulderGroup = new THREE.Group();
     const upperGroup = new THREE.Group();
@@ -462,31 +459,11 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         // Shoulder pauldron: fixed at shoulder, never stretches or scales
         shoulderGroup.add(p.mesh);
       } else if (p.lz <= elbowPrim.lz + 0.04) {
-        // Upper arm sleeve & elbow joint sphere
-        if (p === elbowPrim) {
-          p.mesh.position.copy(eRest);
-        } else {
-          p.mesh.position.set(p.lx * uScale, p.ly * uScale, p.lz * uScale);
-          if (p.shape === 'cylinder' || p.shape === 'capsule') {
-            p.mesh.scale.y = p.sy * uScale;
-          }
-        }
+        // Upper arm sleeve & elbow joint sphere (exact original proportions)
         upperGroup.add(p.mesh);
       } else {
-        // Forearm gauntlet, wrist rocket, glove, hand plate (origin = elbow joint)
-        const relX = p.lx - eRaw.x;
-        const relY = p.ly - eRaw.y;
-        const relZ = p.lz - eRaw.z;
-        if (p.lz >= handPrim.lz - 0.06) {
-          // Glove & hand guard keep 100% original 1.0x proportions, shifted cleanly to forearm tip
-          p.mesh.position.set(relX + handShift.x, relY + handShift.y, relZ + handShift.z);
-        } else {
-          // Gauntlet & wrist rocket bridge cleanly from elbow to wrist
-          p.mesh.position.set(relX * fScale, relY * fScale, relZ * fScale);
-          if (p.shape === 'roundedBox' || p.shape === 'box') {
-            p.mesh.scale.z = p.sz * Math.min(1.24, fScale);
-          }
-        }
+        // Forearm gauntlet, wrist rocket, glove, hand plate (origin = elbow joint, exact 1.0x proportions)
+        p.mesh.position.set(p.lx - eRaw.x, p.ly - eRaw.y, p.lz - eRaw.z);
         forearmGroup.add(p.mesh);
         forearmColliders.push(
           this.buildMeshCollider(
@@ -684,23 +661,23 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     }
     const lowerRowReach = clampNum((activeKeyMaxZ - 1.12) / 0.36, 0, 1);
 
-    // Steady mouse stance so minor trackpad wiggles move only the arm; glide smoothly left only at far-left edge,
-    // or shift subtly toward left/right keys while typing so rigid arms reach every key cleanly
-    const edgeFollow = isMousing ? clampNum((state.leftPawWorld.x + 1.15) * 0.48, -0.22, 0) : 0;
+    // Steady mouse stance so minor trackpad wiggles move only the arm; glide smoothly left at far-left edge,
+    // or shift subtly toward left/right keys while typing so cute short Q-chibi arms reach every key cleanly
+    const edgeFollow = isMousing ? clampNum((state.leftPawWorld.x + 1.10) * 0.52, -0.26, 0) : 0;
     const keySlideX = !isMousing && activeKeyCount > 0
-      ? clampNum((activeKeyBiasX / activeKeyCount - 0.15) * 0.24, -0.18, 0.18)
+      ? clampNum((activeKeyBiasX / activeKeyCount - 0.15) * 0.32, -0.26, 0.26)
       : 0;
-    const targetSlideX = -0.36 * this.mouseStance + edgeFollow + keySlideX * (1 - this.mouseStance);
+    const targetSlideX = -0.44 * this.mouseStance + edgeFollow + keySlideX * (1 - this.mouseStance);
     this.bodySlideX += (targetSlideX - this.bodySlideX) * approach(7.5, dt);
 
-    const targetSlideZ = lowerRowReach * 0.15;
+    const targetSlideZ = lowerRowReach * 0.08 + this.mouseStance * 0.04;
     this.bodySlideZ += (targetSlideZ - this.bodySlideZ) * approach(10, dt);
 
     const targetLeanPitch =
-      0.03 +
-      0.08 * this.mouseStance +
-      (activeTyping ? 0.06 * (1 - this.mouseStance) : 0) +
-      lowerRowReach * 0.10;
+      0.04 +
+      0.14 * this.mouseStance +
+      (activeTyping ? 0.08 * (1 - this.mouseStance) : 0) +
+      lowerRowReach * 0.14;
     this.bodyLeanPitch += (targetLeanPitch - this.bodyLeanPitch) * approach(9.5, dt);
     const targetBodyYaw = -0.14 * this.mouseStance + (this.leftTap - this.rightTap) * 0.035;
     this.bodyYaw += (targetBodyYaw - this.bodyYaw) * approach(9.5, dt);

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { emit } from '@tauri-apps/api/event';
 import {
   isNonCatBreedId,
   isPlazaAccessorySlotSupportedForBreed,
@@ -827,6 +828,9 @@ function renderImportedSkins(): void {
         });
         wardrobe = nextWardrobe;
         host.onAppliedSkin?.(nextSettings, nextWardrobe);
+        if (imp.hasProcedural3D || imp.hasGlb3D || (!imp.hasSprite2D && imp.preferredMode !== '2d')) {
+          void emit('kuro-retry-3d').catch(() => {});
+        }
       } catch (err) {
         console.error('Failed to apply imported skin:', err);
         showStatus(skinStatusEl, err instanceof Error ? err.message : String(err), 'err');

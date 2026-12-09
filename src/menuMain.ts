@@ -1,7 +1,7 @@
 import './style.css';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { emit, listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import { DEFAULT_BUILTIN_CATS, isNonCatBreedId, type CatSkinConfig } from './catSkins';
 import {
@@ -2028,6 +2028,9 @@ async function bootstrap(): Promise<void> {
           patch.catBreed = 'black';
         }
         void applySettingsPatch(patch);
+        if (renderModeAttr === '3d' && inTauriMode) {
+          void emit('kuro-retry-3d').catch(() => {});
+        }
         return;
       }
 

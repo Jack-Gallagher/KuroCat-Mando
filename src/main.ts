@@ -75,6 +75,7 @@ import {
 } from './wardrobeTypes';
 import { resolveAdoptCode } from './wardrobeCodec';
 import { seedLocalMandoIfNeeded } from './localMandoPresets';
+import { createWebgl3dRecovery } from './webgl3dRecovery';
 import type { PlazaCharacter3DInput } from './plazaCharacter3d';
 import type { DesktopFishingController } from './fishingDesktop';
 import type { DesktopFishingController2D } from './fishingDesktop2d';
@@ -1784,7 +1785,8 @@ let engine3d: KuroCatEngine3D | null = null;
 let loading3dPromise: Promise<void> | null = null;
 let dispose3dTimer: number | null = null;
 const IDLE_3D_DISPOSE_MS = 8000;
-let webgl3dUnavailable = false;
+const webgl3dRecovery = createWebgl3dRecovery();
+let webgl3dRetryTimer: number | null = null;
 let isWin7Ulw = false;
 let lastPadPoints: readonly PadPoint[] = [];
 let padUnavailable = false;
@@ -2559,8 +2561,20 @@ function shouldUseGamepadNow(): boolean {
   return gamepadActive;
 }
 
-function wants3DNow(): boolean {
-  if (settings.catBreed === 'dafeiyu' || tailPickerOpen || isWin7Ulw || webgl3dUnavailable) {
+function cancelPendingWebgl3dRetry(): void {
+  if (webgl3dRetryTimer !== null) {
+    window.clearTimeout(webgl3dRetryTimer);
+    webgl3dRetryTimer = null;
+  }
+}
+
+function resetWebgl3dRecovery(): void {
+  cancelPendingWebgl3dRetry();
+  webgl3dRecovery.reset();
+}
+
+function wants3DPreferred(): boolean {
+  if (settings.catBreed === 'dafeiyu' || tailPickerOpen || isWin7Ulw) {
     return false;
   }
   // Naiwa is strictly 3D-only (always uses 3D engine even when global renderMode is '2d')
@@ -2578,6 +2592,25 @@ function wants3DNow(): boolean {
     return true;
   }
   return settings.renderMode !== '2d';
+}
+
+function wants3DNow(): boolean {
+  if (webgl3dRecovery.isUnavailable()) {
+    return false;
+  }
+  return wants3DPreferred();
+}
+
+function scheduleWebgl3dRetry(delayMs: number): void {
+  cancelPendingWebgl3dRetry();
+  webgl3dRetryTimer = window.setTimeout(() => {
+    webgl3dRetryTimer = null;
+    if (displaySleeping || engine3d || loading3dPromise || !wants3DPreferred()) {
+      return;
+    }
+    webgl3dRecovery.beginRetry();
+    activateRenderEngine();
+  }, delayMs);
 }
 
 function syncEngine3DState(): void {
@@ -2963,6 +2996,8 @@ function activateRenderEngine(): void {
           replaceCanvas3d();
           throw new Error('WebGL context lost immediately after creation');
         }
+        cancelPendingWebgl3dRetry();
+        webgl3dRecovery.recordSuccess();
         engine3d = created;
         wardrobeAcc3d = new accMod.AccessoryStage3D(created);
         wardrobeParts3d = new parts3dMod.CustomParts3DStage(created);
@@ -3014,14 +3049,22 @@ function activateRenderEngine(): void {
         }
       })
       .catch((err) => {
-        console.warn('[KuroCat-3D] unavailable, falling back to 2D mode:', err);
-        webgl3dUnavailable = true;
+        const retryDelayMs = webgl3dRecovery.recordFailure();
+        console.warn(
+          retryDelayMs !== null
+            ? `[KuroCat-3D] unavailable, falling back to 2D mode (retrying in ${retryDelayMs}ms):`
+            : '[KuroCat-3D] unavailable, falling back to 2D mode:',
+          err,
+        );
         active3d = false;
         replaceCanvas3d();
         canvas3d.classList.remove('webgl-probe-init');
         canvas3d.classList.add('hidden');
         canvas.classList.remove('hidden');
         activateRenderEngine();
+        if (retryDelayMs !== null) {
+          scheduleWebgl3dRetry(retryDelayMs);
+        }
       })
       .finally(() => {
         loading3dPromise = null;
@@ -3719,7 +3762,7 @@ async function confirmTailPicker(): Promise<void> {
 
 async function applySettingsPatch(patch: Partial<AppSettings>): Promise<void> {
   if (patch.renderMode === '3d') {
-    webgl3dUnavailable = false;
+    resetWebgl3dRecovery();
   }
   const seq = ++settingsPatchSeq;
   settings = { ...settings, ...patch };
@@ -4565,10 +4608,14 @@ async function bootstrap(): Promise<void> {
   await listen<AppSettings>('kuro-settings', (ev) => {
     const prevLock = lastKnownLockState;
     const prevRenderMode = settings.renderMode;
+    const prevCatBreed = settings.catBreed;
     previewOpacityOverride = null;
     settings = ev.payload;
-    if (prevRenderMode === '2d' && settings.renderMode !== '2d') {
-      webgl3dUnavailable = false;
+    if (
+      (prevRenderMode === '2d' && settings.renderMode !== '2d') ||
+      (prevCatBreed !== settings.catBreed && webgl3dRecovery.isUnavailable() && wants3DPreferred())
+    ) {
+      resetWebgl3dRecovery();
     }
     lastKnownLockState = settings.clickThroughLocked;
     syncMenuUI();
@@ -4585,6 +4632,13 @@ async function bootstrap(): Promise<void> {
           { autoHideMs: 2200, kind: 'transient' },
         );
       }
+    }
+  });
+
+  await listen('kuro-retry-3d', () => {
+    if (webgl3dRecovery.isUnavailable() && wants3DPreferred() && !engine3d && !loading3dPromise) {
+      resetWebgl3dRecovery();
+      activateRenderEngine();
     }
   });
 
@@ -5151,6 +5205,10 @@ async function bootstrap(): Promise<void> {
     }
     if (!sleeping) {
       catAudio.onSystemResume();
+      if (webgl3dRecovery.isUnavailable() && wants3DPreferred() && !engine3d && !loading3dPromise) {
+        resetWebgl3dRecovery();
+        activateRenderEngine();
+      }
     }
   });
 

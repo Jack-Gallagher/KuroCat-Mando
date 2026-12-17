@@ -1,10 +1,10 @@
 import { catAudio } from './audio';
-import { formatAgentUsageMeta, resolveDisplayLabel } from './agentCompanionLabel';
+import { formatAgentUsageMeta, localizeAgentStatusText, resolveDisplayLabel } from './agentCompanionLabel';
 import { t } from './i18n';
 
 function resolveCacheHitLabel(): string {
   const localized = t('agent.cache_hit');
-  return localized && localized !== 'agent.cache_hit' ? localized : '缓存';
+  return localized && localized !== 'agent.cache_hit' ? localized : 'cache';
 }
 
 export type AgentStatusKind = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'idle';
@@ -198,6 +198,8 @@ export class AgentCompanionController {
   private static readonly MAX_BUBBLES = 4;
   /** Cap tracked live sessions so identical sessions still count accurately up to ×12. */
   private static readonly MAX_SESSIONS = 12;
+  private overflowPillEl: HTMLDivElement | null = null;
+  private lastAppliedHeightBudget: number | null = null;
   private autoTyping = false;
   private thinkingActive = false;
   private thinkingDemoUntil = 0;
@@ -352,7 +354,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '写代码中…',
+          ev.text || t('agent.status.writing_code'),
           meta,
           'working',
           'working',
@@ -372,7 +374,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '思考中…',
+          ev.text || t('agent.status.thinking'),
           meta,
           'thinking',
           'thinking',
@@ -387,7 +389,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '等你确认操作',
+          ev.text || t('agent.status.awaiting_confirm'),
           meta,
           'waiting',
           'waiting',
@@ -409,7 +411,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '任务完成！',
+          ev.text || t('agent.status.done'),
           meta,
           'done',
           'done',
@@ -426,7 +428,7 @@ export class AgentCompanionController {
         this.showBubble(
           sessionKey,
           displayLabel,
-          ev.text || '任务出错了',
+          ev.text || t('agent.status.error'),
           meta,
           'error',
           'error',
@@ -857,6 +859,10 @@ export class AgentCompanionController {
       domMutated = true;
     }
 
+    // Reset any prior height-budget hiding before layout measurement so the window can measure full
+    // desired height first, then fold strictly if the host window cannot expand any further (#291, #297).
+    this.clearHeightOverflowFold();
+
     const wasHidden = host.classList.contains('hidden');
     const shouldHide = this.bubbles.size === 0 || this.privacyPaused;
     if (shouldHide) {
@@ -882,6 +888,7 @@ export class AgentCompanionController {
     ttlMs: number,
   ): void {
     if (!this.bubbleEl) return;
+    text = localizeAgentStatusText(text, t);
 
     let entry = this.bubbles.get(key);
     if (!entry) {
@@ -1063,7 +1070,144 @@ export class AgentCompanionController {
     return this.bubbles.size;
   }
 
+  /**
+   * Returns the natural (unfolded) height of all currently rendered AI status pills so the
+   * host headroom allocator always knows the true desired expansion height.
+   */
+  public measureNaturalHeight(): number {
+    const host = this.bubbleEl;
+    if (!host || host.classList.contains('hidden')) return 0;
+    const pills = Array.from(host.children).filter(
+      (c): c is HTMLDivElement =>
+        c instanceof HTMLDivElement &&
+        c.classList.contains('agent-bubble') &&
+        !c.classList.contains('agent-bubble-overflow-pill') &&
+        !c.classList.contains('leaving'),
+    );
+    if (pills.length === 0) return 0;
+    const gap = 4;
+    let total = 0;
+    for (let i = 0; i < pills.length; i += 1) {
+      const prevHidden = pills[i].dataset.overflowFolded === '1';
+      if (prevHidden) pills[i].style.display = '';
+      total += Math.ceil(pills[i].offsetHeight);
+      if (prevHidden) pills[i].style.display = 'none';
+      if (i > 0) total += gap;
+    }
+    return total;
+  }
+
+  public clearHeightOverflowFold(): void {
+    const host = this.bubbleEl;
+    this.lastAppliedHeightBudget = null;
+    if (this.overflowPillEl) {
+      this.overflowPillEl.remove();
+      this.overflowPillEl = null;
+    }
+    if (!host) return;
+    for (const child of Array.from(host.children)) {
+      if (child instanceof HTMLElement && child.dataset.overflowFolded === '1') {
+        delete child.dataset.overflowFolded;
+        child.style.display = '';
+      }
+    }
+  }
+
+  /**
+   * Hard-boundary anti-clipping fold (#291, #297):
+   * When the window cannot expand any further (e.g. monitor top edge, Win7 ULW fixed window,
+   * or max headroom cap), keeps the newest pills fully visible and folds any overflowing older
+   * pills into a single compact `+N` pill instead of letting the OS top edge slice a pill in half.
+   */
+  public applyHeightBudget(maxHeightPx: number | null): boolean {
+    const host = this.bubbleEl;
+    if (!host || host.classList.contains('hidden')) {
+      this.clearHeightOverflowFold();
+      return false;
+    }
+    if (maxHeightPx === null || !Number.isFinite(maxHeightPx) || maxHeightPx <= 0) {
+      const hadFold = this.overflowPillEl !== null || this.lastAppliedHeightBudget !== null;
+      this.clearHeightOverflowFold();
+      return hadFold;
+    }
+    const budget = Math.max(24, Math.floor(maxHeightPx));
+    const pills = Array.from(host.children).filter(
+      (c): c is HTMLDivElement =>
+        c instanceof HTMLDivElement &&
+        c.classList.contains('agent-bubble') &&
+        !c.classList.contains('agent-bubble-overflow-pill') &&
+        !c.classList.contains('leaving'),
+    );
+    if (pills.length <= 1) {
+      const hadFold = this.overflowPillEl !== null;
+      this.clearHeightOverflowFold();
+      return hadFold;
+    }
+
+    // Temporarily unhide to measure true heights
+    for (const p of pills) {
+      if (p.dataset.overflowFolded === '1') {
+        p.style.display = '';
+      }
+    }
+    const gap = 4;
+    const heights = pills.map((p) => Math.max(22, Math.ceil(p.offsetHeight)));
+    const naturalTotal = heights.reduce((a, b) => a + b, 0) + gap * (heights.length - 1);
+    if (naturalTotal <= budget) {
+      const hadFold = this.overflowPillEl !== null || this.lastAppliedHeightBudget !== null;
+      this.clearHeightOverflowFold();
+      return hadFold;
+    }
+
+    // Column-reverse renders earlier DOM children at the bottom (closest to cat's head),
+    // and newest sessions are appended at the end (top). Keep the newest pills that fit cleanly
+    // together with a compact ~22px `+N` overflow pill.
+    const OVERFLOW_PILL_EST_H = 22;
+    const kept = new Set<number>();
+    let used = OVERFLOW_PILL_EST_H;
+    // Always keep at least the single newest pill
+    const newestIdx = pills.length - 1;
+    kept.add(newestIdx);
+    used += gap + heights[newestIdx];
+    for (let i = newestIdx - 1; i >= 0; i -= 1) {
+      const h = heights[i] + gap;
+      if (used + h <= budget) {
+        kept.add(i);
+        used += h;
+      }
+    }
+    const hiddenCount = pills.length - kept.size;
+    if (hiddenCount <= 0) {
+      this.clearHeightOverflowFold();
+      return false;
+    }
+
+    for (let i = 0; i < pills.length; i += 1) {
+      if (kept.has(i)) {
+        delete pills[i].dataset.overflowFolded;
+        pills[i].style.display = '';
+      } else {
+        pills[i].dataset.overflowFolded = '1';
+        pills[i].style.display = 'none';
+      }
+    }
+
+    if (!this.overflowPillEl) {
+      const pill = document.createElement('div');
+      pill.className = 'agent-bubble agent-bubble-overflow-pill';
+      pill.dataset.tone = 'info';
+      this.overflowPillEl = pill;
+    }
+    this.overflowPillEl.textContent = `+${hiddenCount}`;
+    if (this.overflowPillEl.parentNode !== host) {
+      host.appendChild(this.overflowPillEl);
+    }
+    this.lastAppliedHeightBudget = budget;
+    return true;
+  }
+
   public dispose(): void {
+    this.clearHeightOverflowFold();
     this.cancelThinkingDemo();
     if (this.realUserInputResumeTimer !== null) {
       window.clearTimeout(this.realUserInputResumeTimer);

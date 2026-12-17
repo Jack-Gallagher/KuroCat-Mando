@@ -44,6 +44,7 @@ const wardrobeTypes = await import('../src/wardrobeTypes.ts');
 
 test('knittingState: target duration is 5400s (1.5h) and defaults are locked/clean', () => {
   assert.equal(knitting.KNITTING_TARGET_SECONDS, 5400);
+  assert.equal(knitting.KNITTING_SCARF_TARGET_SECONDS, 5400);
   assert.equal(knitting.KNITTING_MAX_SESSION_SECONDS, 1080);
   assert.deepEqual(knitting.DEFAULT_KNITTING_PERSISTED, {
     enabled: true,
@@ -51,6 +52,10 @@ test('knittingState: target duration is 5400s (1.5h) and defaults are locked/cle
     santaHatUnlocked: false,
     wearSantaHat: false,
     santaHatBubbleDismissed: false,
+    scarfSeconds: 0,
+    christmasScarfUnlocked: false,
+    wearChristmasScarf: false,
+    christmasScarfBubbleDismissed: false,
     sessionsCount: 0,
   });
 });
@@ -118,6 +123,40 @@ test('knittingState: monotonic merge, sticky one-time bubble dismiss, unlock tra
 
   const unlockedSnap = knitting.buildKnittingSnapshot(unlocked);
   assert.equal(unlockedSnap.stage, 3);
+  assert.equal(unlockedSnap.christmasScarfUnlocked, false);
+  assert.equal(unlockedSnap.scarfSeconds, 0);
+  assert.equal(unlockedSnap.activeProject, 'scarf');
+
+  // Red Christmas Scarf unlocks independently after 1.5h (5400s) scarfSeconds and coexists with Santa Hat
+  const scarfHalf = knitting.mergeKnittingPersisted(unlocked, {
+    totalSeconds: 12000,
+    scarfSeconds: 2700,
+    wearChristmasScarf: true,
+  });
+  assert.equal(scarfHalf.christmasScarfUnlocked, false);
+  assert.equal(scarfHalf.wearChristmasScarf, false);
+
+  const scarfUnlocked = knitting.mergeKnittingPersisted(scarfHalf, {
+    scarfSeconds: 5400,
+    wearChristmasScarf: true,
+  });
+  assert.equal(scarfUnlocked.christmasScarfUnlocked, true);
+  assert.equal(scarfUnlocked.wearChristmasScarf, true);
+  assert.equal(scarfUnlocked.wearSantaHat, true);
+  assert.equal(scarfUnlocked.christmasScarfBubbleDismissed, false);
+
+  const scarfSnap = knitting.buildKnittingSnapshot(scarfUnlocked, { active: true, project: 'scarf' });
+  assert.equal(scarfSnap.scarfProgress, 1);
+  assert.equal(scarfSnap.scarfStage, 3);
+  assert.equal(scarfSnap.stage, 3);
+
+  // Unhydrated zero-progress default cannot wipe unlocked scarf
+  const afterBlank = knitting.mergeKnittingPersisted(scarfUnlocked, {
+    ...knitting.DEFAULT_KNITTING_PERSISTED,
+  });
+  assert.equal(afterBlank.christmasScarfUnlocked, true);
+  assert.equal(afterBlank.wearChristmasScarf, true);
+  assert.equal(afterBlank.scarfSeconds, 5400);
   assert.equal(unlockedSnap.progress, 1);
 
   // Dismiss one-time bubble -> sticky true
@@ -127,19 +166,25 @@ test('knittingState: monotonic merge, sticky one-time bubble dismiss, unlock tra
   assert.equal(dismissed.santaHatBubbleDismissed, true);
 
   // Stale external broadcast with lower totalSeconds, unlocked=false, bubbleDismissed=false
-  // MUST NOT regress totalSeconds, sessionsCount, santaHatUnlocked, or santaHatBubbleDismissed,
-  // while still honoring explicit wearSantaHat toggle!
-  const afterStaleToggleOff = knitting.mergeKnittingPersisted(dismissed, {
+  // MUST NOT regress totalSeconds, sessionsCount, santaHatUnlocked, santaHatBubbleDismissed,
+  // OR wipe an already-worn Santa Hat (Issue #243 stale pre-unlock guard).
+  const afterStalePreUnlock = knitting.mergeKnittingPersisted(dismissed, {
     totalSeconds: 1200,
     sessionsCount: 1,
     santaHatUnlocked: false,
     santaHatBubbleDismissed: false,
     wearSantaHat: false,
   });
-  assert.equal(afterStaleToggleOff.totalSeconds, 5400);
-  assert.equal(afterStaleToggleOff.sessionsCount, 4);
-  assert.equal(afterStaleToggleOff.santaHatUnlocked, true);
-  assert.equal(afterStaleToggleOff.santaHatBubbleDismissed, true);
+  assert.equal(afterStalePreUnlock.totalSeconds, 5400);
+  assert.equal(afterStalePreUnlock.sessionsCount, 4);
+  assert.equal(afterStalePreUnlock.santaHatUnlocked, true);
+  assert.equal(afterStalePreUnlock.santaHatBubbleDismissed, true);
+  assert.equal(afterStalePreUnlock.wearSantaHat, true);
+
+  // Explicit user toggle off (without stale santaHatUnlocked: false) MUST honor wearSantaHat: false!
+  const afterStaleToggleOff = knitting.mergeKnittingPersisted(afterStalePreUnlock, {
+    wearSantaHat: false,
+  });
   assert.equal(afterStaleToggleOff.wearSantaHat, false);
 
   // Toggle wearSantaHat back on & verify localStorage persistence round-trip
@@ -267,7 +312,7 @@ function flattenJson(obj, prefix = '') {
   return out;
 }
 
-test('9-locale parity: all locales/*.json have complete non-empty knitting, wardrobe/plaza, and naiwa keys', () => {
+test('10-locale parity: all locales/*.json have complete non-empty knitting, wardrobe/plaza, and naiwa keys', () => {
   const expectedLocales = [
     'zh-CN',
     'zh-TW',
@@ -278,6 +323,7 @@ test('9-locale parity: all locales/*.json have complete non-empty knitting, ward
     'pt-BR',
     'ru-RU',
     'de-DE',
+    'ar-EG',
   ];
   const localesDir = path.join(repoRoot, 'locales');
   const flatByLocale = {};
@@ -312,7 +358,7 @@ test('9-locale parity: all locales/*.json have complete non-empty knitting, ward
     'fishing.toast_naiwa_auto_crown',
   ];
 
-  const nonCjkLocales = new Set(['en-US', 'ko-KR', 'es-ES', 'pt-BR', 'ru-RU', 'de-DE']);
+  const nonCjkLocales = new Set(['en-US', 'ko-KR', 'es-ES', 'pt-BR', 'ru-RU', 'de-DE', 'ar-EG']);
 
   for (const loc of expectedLocales) {
     const catalog = flatByLocale[loc];

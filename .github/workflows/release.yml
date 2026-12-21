@@ -15,9 +15,18 @@ on:
           - macos
         default: all
       release_tag:
-        description: 'Optional tag label for artifact naming (e.g. v5.2.5-mando.1)'
+        description: 'Optional tag label for artifact naming (e.g. v5.2.5-mando.2)'
         type: string
         default: ''
+      macos_runner:
+        description: 'GitHub-hosted macOS runner pool for Universal build'
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-15-intel
+          - macos-26-intel
+        default: macos-latest
 
 permissions:
   contents: write
@@ -49,7 +58,20 @@ jobs:
         run: npm ci
 
       - name: Build Windows NSIS installer (x64)
-        run: npm run tauri -- build --bundles nsis
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          $tag = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $env:INPUT_TAG
+          } elseif ($env:GITHUB_REF_NAME -match '^v') {
+            $env:GITHUB_REF_NAME
+          } else {
+            "v$(node -p "require('./package.json').version")"
+          }
+          $env:KUROCAT_MANDO_VERSION = $tag
+          Write-Host "Building KuroCat Mando version: $env:KUROCAT_MANDO_VERSION"
+          npm run tauri -- build --bundles nsis
 
       - name: Rename Windows installer asset
         shell: pwsh
@@ -89,7 +111,7 @@ jobs:
 
   build-macos:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.target_platform == 'all' || inputs.target_platform == 'macos' }}
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -114,7 +136,17 @@ jobs:
         run: npm ci
 
       - name: Build Tauri Universal macOS .app
-        run: npm run tauri -- build --target universal-apple-darwin --bundles app
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [[ -z "$TAG" ]]; then
+            if [[ "${GITHUB_REF_NAME}" =~ ^v ]]; then
+              TAG="${GITHUB_REF_NAME}"
+            else
+              TAG="v$(node -p "require('./package.json').version")"
+            fi
+          fi
+          echo "Building KuroCat Mando version: $TAG"
+          KUROCAT_MANDO_VERSION="$TAG" npm run tauri -- build --target universal-apple-darwin --bundles app
 
       - name: Sign, package and verify Universal macOS .dmg and .app.tar.gz
         env:

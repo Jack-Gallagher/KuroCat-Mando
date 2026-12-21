@@ -4,15 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
-const OFFICIAL_API_LATEST: &str = "https://kurocat.org/releases/latest.json";
-const CNB_API_LATEST: &str = "https://cnb.cool/kurocat/KuroCat/-/git/raw/main/latest.json";
-const REPO_API_LATEST: &str = "https://api.github.com/repos/qianyiai/KuroCat/releases/latest";
-const REPO_RELEASES_PAGE: &str = "https://github.com/qianyiai/KuroCat/releases/latest";
-/// Disable upstream KuroCat auto-update polling & self-overwrite in this custom KuroCat Mando fork.
-const DISABLE_UPSTREAM_AUTO_UPDATE: bool = true;
-const OFFICIAL_RELEASES_BASE: &str = "https://kurocat.org/releases";
-const CNB_RELEASES_BASE: &str = "https://cnb.cool/kurocat/KuroCat/-/releases/download";
-const GH_RELEASES_BASE: &str = "https://github.com/qianyiai/KuroCat/releases/download";
+const REPO_OWNER_NAME: &str = "Jack-Gallagher/KuroCat-Mando";
+const REPO_API_LATEST: &str = "https://api.github.com/repos/Jack-Gallagher/KuroCat-Mando/releases/latest";
+const REPO_RELEASES_PAGE: &str = "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/latest";
+const GH_RELEASES_BASE: &str = "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download";
+const GH_EXPANDED_ASSETS_BASE: &str = "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/expanded_assets";
 const FIRST_RUN_MARKER_FILE: &str = ".first-run-pending";
 
 const DOWNLOAD_MIN_SPEED_BYTES_PER_SEC: u64 = 30 * 1024;
@@ -24,7 +20,7 @@ const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
 const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
 const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("KUROCAT_MANDO_APP_VERSION");
 
 static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
 static PENDING_FIRST_RUN: AtomicBool = AtomicBool::new(false);
@@ -48,10 +44,12 @@ pub fn init_first_run_flag(is_fresh_install: bool) {
     }
 }
 
+#[allow(dead_code)]
 fn has_pending_first_run() -> bool {
     PENDING_FIRST_RUN.load(Ordering::SeqCst)
 }
 
+#[allow(dead_code)]
 fn consume_first_run_flag() {
     if PENDING_FIRST_RUN.swap(false, Ordering::SeqCst) {
         let _ = std::fs::remove_file(first_run_marker_path());
@@ -59,9 +57,10 @@ fn consume_first_run_flag() {
 }
 
 fn user_agent_value() -> String {
-    format!("KuroCat/{} ({})", CURRENT_VERSION, std::env::consts::OS)
+    format!("KuroCat-Mando/{} ({})", CURRENT_VERSION, std::env::consts::OS)
 }
 
+#[allow(dead_code)]
 fn build_mirror_latest_url(base_url: &str, is_first_run: bool) -> String {
     if is_first_run {
         format!("{}?first=1", base_url)
@@ -146,8 +145,32 @@ pub fn parse_semver(raw: &str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
+/// Parses both plain semver (`5.2.5` -> `(5, 2, 5, 0)`) and Mando fork release tags
+/// (`v5.2.5-mando.2` -> `(5, 2, 5, 2)`) so Mando revisions on the same upstream version
+/// are accurately ordered for self-updates.
+pub fn parse_mando_version(raw: &str) -> (u64, u64, u64, u64) {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let (major, minor, patch) = parse_semver(clean);
+    let mando_rev = clean
+        .split_once('-')
+        .and_then(|(_, suffix)| {
+            let lower = suffix.to_ascii_lowercase();
+            let rest = lower
+                .strip_prefix("mando.")
+                .or_else(|| lower.strip_prefix("mando"))?;
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse::<u64>().ok()
+            }
+        })
+        .unwrap_or(0);
+    (major, minor, patch, mando_rev)
+}
+
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    parse_semver(latest) > parse_semver(current)
+    parse_mando_version(latest) > parse_mando_version(current)
 }
 
 fn extract_sha256(digest: &Option<String>) -> Option<String> {
@@ -707,7 +730,7 @@ fn resolve_changelog_url(rel: &GhRelease, latest_clean: &str) -> String {
     if clean.is_empty() {
         REPO_RELEASES_PAGE.to_string()
     } else {
-        format!("https://github.com/qianyiai/KuroCat/releases/tag/v{}", clean)
+        format!("https://github.com/{}/releases/tag/v{}", REPO_OWNER_NAME, clean)
     }
 }
 
@@ -725,16 +748,19 @@ fn is_valid_https_download_url(url: &str) -> bool {
     u.starts_with("https://") && !u.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn is_win7_portable_asset(install_kind: &str, asset_name: &str) -> bool {
-    let lower = asset_name.to_ascii_lowercase();
-    install_kind == "windows-win7"
-        || install_kind == "windows-win7-x86"
-        || (lower.contains("win7") && lower.ends_with(".zip"))
+/// Strictly pins all self-update artifact downloads to this fork's own GitHub Releases
+/// so KuroCat Mando can never accidentally download or overwrite itself with upstream builds.
+fn is_allowed_mando_download_url(url: &str) -> bool {
+    let u = url.trim();
+    if !is_valid_https_download_url(u) {
+        return false;
+    }
+    u.starts_with(&format!("{}/", GH_RELEASES_BASE))
 }
 
-fn push_unique_https_url(out: &mut Vec<String>, candidate: &str) {
+fn push_unique_mando_url(out: &mut Vec<String>, candidate: &str) {
     let trimmed = candidate.trim();
-    if !is_valid_https_download_url(trimmed) {
+    if !is_allowed_mando_download_url(trimmed) {
         return;
     }
     if !out.iter().any(|existing| existing == trimmed) {
@@ -745,28 +771,18 @@ fn push_unique_https_url(out: &mut Vec<String>, candidate: &str) {
 fn build_download_candidates(
     tag_name: &str,
     asset: &GhAsset,
-    install_kind: &str,
+    _install_kind: &str,
 ) -> Vec<String> {
     let mut urls = Vec::new();
-    push_unique_https_url(&mut urls, &asset.browser_download_url);
+    push_unique_mando_url(&mut urls, &asset.browser_download_url);
     for mirror in &asset.mirror_urls {
-        push_unique_https_url(&mut urls, mirror);
+        push_unique_mando_url(&mut urls, mirror);
     }
 
     let tag = normalize_release_tag(tag_name);
     let asset_name = asset.name.trim();
     if !tag.is_empty() && !asset_name.is_empty() {
-        if !is_win7_portable_asset(install_kind, asset_name) {
-            push_unique_https_url(
-                &mut urls,
-                &format!("{}/{}/{}", CNB_RELEASES_BASE, tag, asset_name),
-            );
-        }
-        push_unique_https_url(
-            &mut urls,
-            &format!("{}/{}/{}", OFFICIAL_RELEASES_BASE, tag, asset_name),
-        );
-        push_unique_https_url(
+        push_unique_mando_url(
             &mut urls,
             &format!("{}/{}/{}", GH_RELEASES_BASE, tag, asset_name),
         );
@@ -778,25 +794,15 @@ fn build_download_candidates(
 fn collect_install_download_candidates(info: &UpdateInfo) -> Vec<String> {
     let mut urls = Vec::new();
     for u in &info.download_urls {
-        push_unique_https_url(&mut urls, u);
+        push_unique_mando_url(&mut urls, u);
     }
     if let Some(primary) = info.download_url.as_deref() {
-        push_unique_https_url(&mut urls, primary);
+        push_unique_mando_url(&mut urls, primary);
     }
     let tag = normalize_release_tag(&info.latest_version);
     if let Some(name) = info.asset_name.as_deref().map(str::trim) {
         if !tag.is_empty() && !name.is_empty() {
-            if !is_win7_portable_asset(&info.install_kind, name) {
-                push_unique_https_url(
-                    &mut urls,
-                    &format!("{}/{}/{}", CNB_RELEASES_BASE, tag, name),
-                );
-            }
-            push_unique_https_url(
-                &mut urls,
-                &format!("{}/{}/{}", OFFICIAL_RELEASES_BASE, tag, name),
-            );
-            push_unique_https_url(
+            push_unique_mando_url(
                 &mut urls,
                 &format!("{}/{}/{}", GH_RELEASES_BASE, tag, name),
             );
@@ -807,15 +813,64 @@ fn collect_install_download_candidates(info: &UpdateInfo) -> Vec<String> {
 
 #[cfg(any(windows, target_os = "macos", test))]
 fn describe_mirror_label(url: &str) -> &'static str {
-    if url.starts_with("https://cnb.cool/") {
-        "国内加速镜像 (CNB)"
-    } else if url.starts_with("https://kurocat.org/") {
-        "官方主线路"
-    } else if url.starts_with("https://github.com/") {
-        "GitHub 备用源"
+    if url.starts_with(&format!("https://github.com/{}/", REPO_OWNER_NAME)) {
+        "KuroCat Mando GitHub Release"
     } else {
-        "备用加速镜像"
+        "GitHub 源"
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct WebLatestTag {
+    tag_name: String,
+}
+
+/// Parses GitHub's zero-rate-limit `/releases/expanded_assets/<tag>` HTML fragment into
+/// `GhAsset` entries (filename, own-repo download URL, and `sha256:` digest) as a fallback
+/// whenever `api.github.com` hits anonymous IP rate limits.
+fn parse_expanded_assets_html(html: &str, tag_name: &str) -> Vec<GhAsset> {
+    let clean_tag = tag_name.trim();
+    if clean_tag.is_empty() {
+        return Vec::new();
+    }
+    let prefix = format!("/{}/releases/download/{}/", REPO_OWNER_NAME, clean_tag);
+    let mut assets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for chunk in html.split("<li").skip(1) {
+        let row = chunk.split("</li>").next().unwrap_or(chunk);
+        let Some(href_pos) = row.find(&prefix) else {
+            continue;
+        };
+        let after_prefix = &row[href_pos + prefix.len()..];
+        let Some(end_quote) = after_prefix.find('"') else {
+            continue;
+        };
+        let raw_name = &after_prefix[..end_quote];
+        if raw_name.is_empty()
+            || raw_name.contains('/')
+            || raw_name.contains('?')
+            || !seen.insert(raw_name.to_string())
+        {
+            continue;
+        }
+        let digest = row.find("sha256:").and_then(|pos| {
+            let hex = row.get(pos + 7..pos + 71)?;
+            if hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                Some(format!("sha256:{}", hex.to_ascii_lowercase()))
+            } else {
+                None
+            }
+        });
+        assets.push(GhAsset {
+            name: raw_name.to_string(),
+            browser_download_url: format!("{}/{}/{}", GH_RELEASES_BASE, clean_tag, raw_name),
+            mirror_urls: Vec::new(),
+            size: None,
+            digest,
+        });
+    }
+    assets
 }
 
 fn build_update_info_from_release(
@@ -1574,81 +1629,70 @@ pub(crate) fn post_json_fire_and_forget(url: &str, json_body: &str) {
 }
 
 #[cfg(windows)]
-fn fetch_latest_release_json(background: bool) -> Result<String, String> {
-    // 1. Official kurocat.org (Cloudflare free + exact DAU + ?first=1 tracking)
-    // 2. CNB China mainland mirror (Tencent Cloud direct, zero-auth raw latest.json)
-    // 3. GitHub Releases API fallback
-    let is_first = has_pending_first_run();
-    let mirror_hdrs = if is_first {
-        Some("Accept: application/json\r\nCache-Control: no-cache\r\nX-KuroCat-First-Run: 1\r\n")
+fn fetch_latest_release(background: bool) -> Result<GhRelease, String> {
+    // 1. Primary: own fork GitHub Releases REST API (includes body + asset sizes + sha256 digests)
+    // 2. Fallback: zero-rate-limit GitHub Releases web JSON + expanded_assets HTML
+    let (conn_ms, recv_ms) = if background {
+        (5_000, 10_000)
     } else {
-        Some("Accept: application/json\r\nCache-Control: no-cache\r\n")
+        (4_500, 8_000)
     };
-    let plain_json_hdrs = Some("Accept: application/json\r\nCache-Control: no-cache\r\n");
-
-    let (primary_conn, primary_recv, cnb_conn, cnb_recv, gh_conn, gh_recv) = if background {
-        (5_000, 7_000, 4_000, 6_000, 5_000, 10_000)
-    } else {
-        (3_500, 5_000, 3_000, 5_000, 4_500, 8_000)
+    let timeouts = winhttp_client::Timeouts {
+        resolve_ms: conn_ms,
+        connect_ms: conn_ms,
+        send_ms: 6_000,
+        receive_ms: recv_ms,
     };
 
     let mut errors: Vec<String> = Vec::new();
-
-    // Hop 1: kurocat.org
-    let official_url = build_mirror_latest_url(OFFICIAL_API_LATEST, is_first);
-    match fetch_json_from_url(
-        &official_url,
-        mirror_hdrs,
-        winhttp_client::Timeouts {
-            resolve_ms: primary_conn,
-            connect_ms: primary_conn,
-            send_ms: 5_000,
-            receive_ms: primary_recv,
-        },
-    ) {
-        Ok(text) if serde_json::from_str::<GhRelease>(&text).is_ok() => {
-            if is_first {
-                consume_first_run_flag();
-            }
-            return Ok(text);
-        }
-        Ok(_) => errors.push("官方镜像返回格式异常".to_string()),
-        Err(e) => errors.push(format!("官方: {}", e)),
-    }
-
-    // Hop 2: CNB domestic Tencent Cloud mirror (no ?first=1 so DAU first-run retries next time kurocat.org is reachable)
-    match fetch_json_from_url(
-        CNB_API_LATEST,
-        plain_json_hdrs,
-        winhttp_client::Timeouts {
-            resolve_ms: cnb_conn,
-            connect_ms: cnb_conn,
-            send_ms: 5_000,
-            receive_ms: cnb_recv,
-        },
-    ) {
-        Ok(text) if serde_json::from_str::<GhRelease>(&text).is_ok() => return Ok(text),
-        Ok(_) => errors.push("CNB 国内镜像返回格式异常".to_string()),
-        Err(e) => errors.push(format!("CNB: {}", e)),
-    }
-
-    // Hop 3: GitHub Releases API
     match fetch_json_from_url(
         REPO_API_LATEST,
-        Some("Accept: application/vnd.github+json\r\n"),
-        winhttp_client::Timeouts {
-            resolve_ms: gh_conn,
-            connect_ms: gh_conn,
-            send_ms: 6_000,
-            receive_ms: gh_recv,
-        },
+        Some("Accept: application/vnd.github+json\r\nCache-Control: no-cache\r\n"),
+        timeouts,
     ) {
-        Ok(text) if serde_json::from_str::<GhRelease>(&text).is_ok() => Ok(text),
-        Ok(_) => Err("GitHub 更新接口返回格式异常".to_string()),
+        Ok(text) => match serde_json::from_str::<GhRelease>(&text) {
+            Ok(rel) if !rel.tag_name.trim().is_empty() => return Ok(rel),
+            _ => errors.push("GitHub API 返回格式异常".to_string()),
+        },
+        Err(e) => errors.push(format!("GitHub API: {}", e)),
+    }
+
+    match fetch_json_from_url(
+        REPO_RELEASES_PAGE,
+        Some("Accept: application/json\r\nCache-Control: no-cache\r\n"),
+        timeouts,
+    ) {
+        Ok(text) => {
+            let web_latest: WebLatestTag = serde_json::from_str(&text)
+                .map_err(|e| format!("解析 GitHub Release 页面失败: {}", e))?;
+            let tag = web_latest.tag_name.trim().to_string();
+            if tag.is_empty() {
+                return Err("GitHub Release 页面缺少版本号".to_string());
+            }
+            let assets_url = format!("{}/{}", GH_EXPANDED_ASSETS_BASE, tag);
+            let assets = fetch_json_from_url(
+                &assets_url,
+                Some("Accept: text/html\r\nCache-Control: no-cache\r\n"),
+                timeouts,
+            )
+            .map(|html| parse_expanded_assets_html(&html, &tag))
+            .unwrap_or_default();
+            Ok(GhRelease {
+                html_url: Some(format!(
+                    "https://github.com/{}/releases/tag/{}",
+                    REPO_OWNER_NAME, tag
+                )),
+                tag_name: tag,
+                changelog_url: None,
+                body: None,
+                highlights: Vec::new(),
+                assets,
+            })
+        }
         Err(e) => {
-            errors.push(format!("GitHub: {}", e));
+            errors.push(format!("GitHub Web: {}", e));
             Err(format!(
-                "连接更新服务器失败（{}），请检查网络或代理设置",
+                "连接 KuroCat Mando 更新源失败（{}），请检查网络或代理设置",
                 errors.join("；")
             ))
         }
@@ -1793,78 +1837,74 @@ pub(crate) fn post_json_fire_and_forget(url: &str, json_body: &str) {
 }
 
 #[cfg(not(windows))]
-fn fetch_latest_release_json(background: bool) -> Result<String, String> {
-    // 1. Official kurocat.org (Cloudflare free + exact DAU + ?first=1 tracking)
-    // 2. CNB China mainland mirror (Tencent Cloud direct)
-    // 3. GitHub Releases API fallback
-    let is_first = has_pending_first_run();
-    let (primary_conn, primary_max, cnb_conn, cnb_max, gh_conn, gh_max) = if background {
-        ("5", "8", "4", "6", "5", "10")
-    } else {
-        ("4", "6", "3", "5", "5", "9")
-    };
+fn fetch_latest_release(background: bool) -> Result<GhRelease, String> {
+    // 1. Primary: own fork GitHub Releases REST API (includes body + asset sizes + sha256 digests)
+    // 2. Fallback: zero-rate-limit GitHub Releases web JSON + expanded_assets HTML
+    let (conn_secs, max_secs) = if background { ("5", "10") } else { ("4", "9") };
 
-    let official_url = build_mirror_latest_url(OFFICIAL_API_LATEST, is_first);
-    if let Ok(text) = fetch_json_from_url(
-        &official_url,
-        "Accept: application/json",
-        primary_conn,
-        primary_max,
-        is_first,
-    ) {
-        if serde_json::from_str::<GhRelease>(&text).is_ok() {
-            if is_first {
-                consume_first_run_flag();
-            }
-            return Ok(text);
-        }
-    }
-
-    if let Ok(text) = fetch_json_from_url(
-        CNB_API_LATEST,
-        "Accept: application/json",
-        cnb_conn,
-        cnb_max,
-        false,
-    ) {
-        if serde_json::from_str::<GhRelease>(&text).is_ok() {
-            return Ok(text);
-        }
-    }
-
-    fetch_json_from_url(
+    let mut errors: Vec<String> = Vec::new();
+    match fetch_json_from_url(
         REPO_API_LATEST,
         "Accept: application/vnd.github+json",
-        gh_conn,
-        gh_max,
+        conn_secs,
+        max_secs,
         false,
-    )
+    ) {
+        Ok(text) => match serde_json::from_str::<GhRelease>(&text) {
+            Ok(rel) if !rel.tag_name.trim().is_empty() => return Ok(rel),
+            _ => errors.push("GitHub API 返回格式异常".to_string()),
+        },
+        Err(e) => errors.push(format!("GitHub API: {}", e)),
+    }
+
+    match fetch_json_from_url(
+        REPO_RELEASES_PAGE,
+        "Accept: application/json",
+        conn_secs,
+        max_secs,
+        false,
+    ) {
+        Ok(text) => {
+            let web_latest: WebLatestTag = serde_json::from_str(&text)
+                .map_err(|e| format!("解析 GitHub Release 页面失败: {}", e))?;
+            let tag = web_latest.tag_name.trim().to_string();
+            if tag.is_empty() {
+                return Err("GitHub Release 页面缺少版本号".to_string());
+            }
+            let assets_url = format!("{}/{}", GH_EXPANDED_ASSETS_BASE, tag);
+            let assets = fetch_json_from_url(
+                &assets_url,
+                "Accept: text/html",
+                conn_secs,
+                max_secs,
+                false,
+            )
+            .map(|html| parse_expanded_assets_html(&html, &tag))
+            .unwrap_or_default();
+            Ok(GhRelease {
+                html_url: Some(format!(
+                    "https://github.com/{}/releases/tag/{}",
+                    REPO_OWNER_NAME, tag
+                )),
+                tag_name: tag,
+                changelog_url: None,
+                body: None,
+                highlights: Vec::new(),
+                assets,
+            })
+        }
+        Err(e) => {
+            errors.push(format!("GitHub Web: {}", e));
+            Err(format!(
+                "连接 KuroCat Mando 更新源失败（{}），请检查网络或代理设置",
+                errors.join("；")
+            ))
+        }
+    }
 }
 
 fn check_latest_update_inner(background: bool) -> Result<UpdateInfo, String> {
-    if DISABLE_UPSTREAM_AUTO_UPDATE {
-        let info = UpdateInfo {
-            current_version: CURRENT_VERSION.to_string(),
-            latest_version: CURRENT_VERSION.to_string(),
-            has_update: false,
-            release_url: "https://github.com/Jack-Gallagher/KuroCat-Mando".to_string(),
-            changelog_url: "https://github.com/Jack-Gallagher/KuroCat-Mando/commits/main".to_string(),
-            asset_name: None,
-            download_url: None,
-            download_urls: Vec::new(),
-            asset_sha256: None,
-            asset_size: None,
-            install_kind: detect_install_kind().to_string(),
-            notes_summary: String::new(),
-            release_notes: Vec::new(),
-        };
-        store_cached_update_info(&info);
-        return Ok(info);
-    }
-    let raw_json = fetch_latest_release_json(background)?;
-    let rel: GhRelease = serde_json::from_str(&raw_json)
-        .map_err(|e| format!("解析最新版本信息失败: {}", e))?;
-
+    let rel = fetch_latest_release(background)?;
     let install_kind = detect_install_kind();
     let info = build_update_info_from_release(&rel, CURRENT_VERSION, install_kind);
     store_cached_update_info(&info);
@@ -2029,7 +2069,7 @@ fn download_with_mirrors_windows(
         }
     }
     Err(format!(
-        "所有更新镜像均下载失败（最后错误：{}），请检查网络或前往官网/夸克网盘手动下载",
+        "更新包下载失败（最后错误：{}），请检查网络或前往 GitHub Releases 页面手动下载",
         last_err
     ))
 }
@@ -2187,7 +2227,7 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
     }
 
     let app_bundle = find_current_macos_app_bundle()
-        .unwrap_or_else(|| PathBuf::from("/Applications/KuroCat.app"));
+        .unwrap_or_else(|| PathBuf::from("/Applications/KuroCat Mando.app"));
 
     let temp_dir = std::env::temp_dir().join(format!("kurocat-update-{}", info.latest_version));
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2223,7 +2263,7 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
                 "--max-time",
                 &max_time,
                 "-H",
-                &format!("User-Agent: KuroCat/{}", CURRENT_VERSION),
+                &format!("User-Agent: {}", user_agent_value()),
                 "-o",
                 archive_path.to_str().unwrap_or("/tmp/KuroCat-update.app.tar.gz"),
                 url,
@@ -2286,7 +2326,7 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
     if !downloaded_ok {
         let _ = std::fs::remove_dir_all(&temp_dir);
         return Err(format!(
-            "所有更新镜像均下载失败（最后错误：{}），请检查网络或前往官网/夸克网盘手动下载",
+            "更新包下载失败（最后错误：{}），请检查网络或前往 GitHub Releases 页面手动下载",
             last_err
         ));
     }
@@ -2347,8 +2387,8 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
            /usr/bin/xattr -dr com.apple.quarantine '{dst}' 2>/dev/null || true; \
            REQ=$(/usr/bin/codesign -d -r- '{dst}' 2>&1 || true); \
            if printf '%s' \"$REQ\" | /usr/bin/grep -q 'cdhash' && ! printf '%s' \"$REQ\" | /usr/bin/grep -q 'anchor apple'; then \
-             /usr/bin/tccutil reset Accessibility com.kurocat.pet >/dev/null 2>&1 || true; \
-             /usr/bin/tccutil reset ListenEvent com.kurocat.pet >/dev/null 2>&1 || true; \
+             /usr/bin/tccutil reset Accessibility com.kurocat.mando >/dev/null 2>&1 || true; \
+             /usr/bin/tccutil reset ListenEvent com.kurocat.mando >/dev/null 2>&1 || true; \
              sleep 0.2; \
            fi; \
            /usr/bin/open -n '{dst}' --args --wait-pid {pid}; \
@@ -2388,6 +2428,20 @@ pub fn perform_update_install(app: &AppHandle, info: UpdateInfo) -> Result<(), S
             app,
             "up_to_date",
             format!("已是最新版本 v{}", info.current_version),
+            Some(info),
+        );
+        return Ok(());
+    }
+
+    if info.download_url.is_none() && info.download_urls.is_empty() {
+        open_url_in_browser(&info.release_url);
+        emit_progress(
+            app,
+            "up_to_date",
+            format!(
+                "v{} 对应平台安装包尚未上传，已在浏览器打开 GitHub Release 页面",
+                info.latest_version
+            ),
             Some(info),
         );
         return Ok(());
@@ -2452,11 +2506,19 @@ fn sleep_interval_with_wake_detect(target_secs: u64) {
     }
 }
 
-pub fn start_background_update_checker(app: AppHandle) {
-    if DISABLE_UPSTREAM_AUTO_UPDATE {
-        let _ = app;
-        return;
+fn should_notify_background_update_info(
+    last_notified_ver: &mut Option<String>,
+    info: &UpdateInfo,
+) -> bool {
+    // Only pop up an automatic background update toast once an installer asset for this OS
+    // has actually been uploaded to the GitHub Release (prevents premature alerts while CI builds).
+    if !info.has_update || info.download_url.is_none() {
+        return false;
     }
+    should_notify_background_update(last_notified_ver, &info.latest_version)
+}
+
+pub fn start_background_update_checker(app: AppHandle) {
     std::thread::spawn(move || {
         // Gentle initial delay after launch so startup stays instant & quiet
         std::thread::sleep(std::time::Duration::from_secs(BG_UPDATE_INITIAL_DELAY_SECS));
@@ -2469,9 +2531,7 @@ pub fn start_background_update_checker(app: AppHandle) {
 
         loop {
             if let Ok(info) = check_latest_update_background() {
-                if info.has_update
-                    && should_notify_background_update(&mut last_notified_ver, &info.latest_version)
-                {
+                if should_notify_background_update_info(&mut last_notified_ver, &info) {
                     emit_progress(
                         &app,
                         "available",
@@ -2498,6 +2558,17 @@ mod tests {
         assert!(is_newer_version("5.0.0", "4.9.9"));
         assert!(!is_newer_version("4.4.0", "4.4.0"));
         assert!(!is_newer_version("v4.3.9", "4.4.0"));
+
+        // Mando fork revision ordering
+        assert_eq!(parse_mando_version("5.2.5"), (5, 2, 5, 0));
+        assert_eq!(parse_mando_version("v5.2.5-mando.1"), (5, 2, 5, 1));
+        assert_eq!(parse_mando_version("v5.2.5-mando.12"), (5, 2, 5, 12));
+        assert!(is_newer_version("v5.2.5-mando.1", "5.2.5"));
+        assert!(is_newer_version("v5.2.5-mando.2", "5.2.5-mando.1"));
+        assert!(is_newer_version("v5.2.6-mando.1", "5.2.5-mando.9"));
+        assert!(!is_newer_version("v5.2.5-mando.1", "5.2.5-mando.1"));
+        assert!(!is_newer_version("v5.2.5-mando.1", "5.2.5-mando.2"));
+        assert!(!is_newer_version("5.2.5", "5.2.5-mando.1"));
     }
 
     #[test]
@@ -2703,15 +2774,15 @@ mod tests {
     #[test]
     fn user_agent_and_first_run_url_are_formatted_cleanly() {
         let ua = user_agent_value();
-        assert!(ua.starts_with(&format!("KuroCat/{} (", CURRENT_VERSION)));
+        assert!(ua.starts_with(&format!("KuroCat-Mando/{} (", CURRENT_VERSION)));
         assert!(ua.ends_with(')'));
         assert_eq!(
-            build_mirror_latest_url(OFFICIAL_API_LATEST, false),
-            OFFICIAL_API_LATEST
+            build_mirror_latest_url(REPO_API_LATEST, false),
+            REPO_API_LATEST
         );
         assert_eq!(
-            build_mirror_latest_url(OFFICIAL_API_LATEST, true),
-            format!("{}?first=1", OFFICIAL_API_LATEST)
+            build_mirror_latest_url(REPO_API_LATEST, true),
+            format!("{}?first=1", REPO_API_LATEST)
         );
     }
 
@@ -2775,7 +2846,7 @@ mod tests {
         assert_eq!(info.release_url, "https://kurocat.org/");
         assert_eq!(
             info.changelog_url,
-            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.1"
+            "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/tag/v5.2.1"
         );
         assert_eq!(
             info.release_notes,
@@ -2790,7 +2861,7 @@ mod tests {
         let serialized = serde_json::to_value(&info).expect("serialize UpdateInfo");
         assert_eq!(
             serialized["changelogUrl"],
-            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.1"
+            "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/tag/v5.2.1"
         );
         assert_eq!(serialized["releaseNotes"].as_array().map(|a| a.len()), Some(4));
     }
@@ -2874,97 +2945,132 @@ mod tests {
     }
 
     #[test]
-    fn download_candidates_prioritize_primary_then_mirrors_then_cnb_and_github() {
+    fn download_candidates_are_strictly_pinned_to_mando_repo() {
         let sample = r#"{
-            "tag_name": "v5.2.3",
-            "html_url": "https://kurocat.org/",
+            "tag_name": "v5.2.5-mando.2",
+            "html_url": "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/tag/v5.2.5-mando.2",
             "assets": [
                 {
-                    "name": "KuroCat-5.2.3-x64-setup.exe",
-                    "browser_download_url": "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                    "name": "KuroCat-Mando-v5.2.5-mando.2-windows-x64-setup.exe",
+                    "browser_download_url": "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.2/KuroCat-Mando-v5.2.5-mando.2-windows-x64-setup.exe",
                     "mirror_urls": [
-                        "https://dl.example.cn/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                        "http://insecure.example.com/blocked.exe",
-                        "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe"
+                        "https://kurocat.org/releases/v5.2.5/KuroCat-5.2.5-x64-setup.exe",
+                        "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.5/KuroCat-5.2.5-x64-setup.exe",
+                        "https://github.com/qianyiai/KuroCat/releases/download/v5.2.5/KuroCat-5.2.5-x64-setup.exe",
+                        "http://insecure.example.com/blocked.exe"
                     ],
-                    "size": 4400000
-                }
-            ]
-        }"#;
-        let rel: GhRelease = serde_json::from_str(sample).expect("parse mirror_urls json");
-        let info = build_update_info_from_release(&rel, "5.2.2", "windows-nsis");
-        assert_eq!(
-            info.download_urls,
-            vec![
-                "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                "https://dl.example.cn/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-            ]
-        );
-        assert_eq!(info.download_url.as_deref(), Some(info.download_urls[0].as_str()));
-    }
-
-    #[test]
-    fn download_candidates_from_cnb_latest_json_put_cnb_first() {
-        let sample = r#"{
-            "tag_name": "v5.2.3",
-            "html_url": "https://kurocat.org/",
-            "assets": [
+                    "size": 8540000
+                },
                 {
-                    "name": "KuroCat-5.2.3-x64-setup.exe",
-                    "browser_download_url": "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                    "mirror_urls": [
-                        "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                        "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe"
-                    ]
+                    "name": "KuroCat-Mando-v5.2.5-mando.2-macos-universal.app.tar.gz",
+                    "browser_download_url": "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.2/KuroCat-Mando-v5.2.5-mando.2-macos-universal.app.tar.gz",
+                    "size": 9100000
                 }
             ]
         }"#;
-        let rel: GhRelease = serde_json::from_str(sample).expect("parse cnb latest.json");
-        let info = build_update_info_from_release(&rel, "5.2.2", "windows-nsis");
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse mando release json");
+        let win_info = build_update_info_from_release(&rel, "5.2.5-mando.1", "windows-nsis");
+        assert!(win_info.has_update);
         assert_eq!(
-            info.download_urls,
+            win_info.download_urls,
             vec![
-                "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.2/KuroCat-Mando-v5.2.5-mando.2-windows-x64-setup.exe",
+            ]
+        );
+        assert_eq!(win_info.download_url.as_deref(), Some(win_info.download_urls[0].as_str()));
+        assert_eq!(describe_mirror_label(&win_info.download_urls[0]), "KuroCat Mando GitHub Release");
+
+        let mac_info = build_update_info_from_release(&rel, "5.2.5-mando.1", "macos-app");
+        assert!(mac_info.has_update);
+        assert_eq!(
+            mac_info.asset_name.as_deref(),
+            Some("KuroCat-Mando-v5.2.5-mando.2-macos-universal.app.tar.gz")
+        );
+        assert_eq!(
+            mac_info.download_urls,
+            vec![
+                "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.2/KuroCat-Mando-v5.2.5-mando.2-macos-universal.app.tar.gz",
             ]
         );
     }
 
     #[test]
-    fn download_candidates_skip_cnb_for_huge_win7_portable_zips() {
-        let sample = r#"{
-            "tag_name": "v5.2.3",
-            "assets": [
-                {
-                    "name": "KuroCat-v5.2.3-win7-x64-portable.zip",
-                    "browser_download_url": "https://kurocat.org/releases/v5.2.3/KuroCat-v5.2.3-win7-x64-portable.zip"
-                }
-            ]
-        }"#;
-        let rel: GhRelease = serde_json::from_str(sample).expect("parse win7 json");
-        let info = build_update_info_from_release(&rel, "5.2.2", "windows-win7");
+    fn expanded_assets_html_fallback_extracts_mando_assets_and_sha256() {
+        let html = r#"
+        <ul>
+          <li class="Box-row">
+            <a href="/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.1/KuroCat-Mando-v5.2.5-mando.1-macos-universal.app.tar.gz">mac</a>
+            <span>sha256:f09057bf488e6ff5b713b34e3285d09f4d3987ea47947af99b39ec107cf09017</span>
+          </li>
+          <li class="Box-row">
+            <a href="/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.1/KuroCat-Mando-v5.2.5-mando.1-windows-x64-setup.exe">win</a>
+            <span>sha256:7555913f3bff508651319ee2e1a413706f568ac6c523f4fb700a60526c878de8</span>
+          </li>
+          <li class="Box-row">
+            <a href="/qianyiai/KuroCat/releases/download/v5.2.5-mando.1/KuroCat-fake.exe">foreign</a>
+          </li>
+        </ul>
+        "#;
+        let assets = parse_expanded_assets_html(html, "v5.2.5-mando.1");
+        assert_eq!(assets.len(), 2);
+        let mac = select_asset(&assets, "macos-app").expect("select mac tar.gz");
         assert_eq!(
-            info.download_urls,
-            vec![
-                "https://kurocat.org/releases/v5.2.3/KuroCat-v5.2.3-win7-x64-portable.zip",
-                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-v5.2.3-win7-x64-portable.zip",
-            ]
+            mac.name,
+            "KuroCat-Mando-v5.2.5-mando.1-macos-universal.app.tar.gz"
+        );
+        assert_eq!(
+            extract_sha256(&mac.digest).as_deref(),
+            Some("f09057bf488e6ff5b713b34e3285d09f4d3987ea47947af99b39ec107cf09017")
+        );
+        let win = select_asset(&assets, "windows-nsis").expect("select win setup");
+        assert_eq!(
+            win.name,
+            "KuroCat-Mando-v5.2.5-mando.1-windows-x64-setup.exe"
+        );
+        assert_eq!(
+            extract_sha256(&win.digest).as_deref(),
+            Some("7555913f3bff508651319ee2e1a413706f568ac6c523f4fb700a60526c878de8")
         );
     }
 
     #[test]
-    fn collect_install_download_candidates_synthesizes_fallbacks_when_download_urls_empty() {
+    fn background_notification_waits_until_platform_asset_is_ready() {
+        let windows_only_rel = GhRelease {
+            tag_name: "v5.2.5-mando.2".to_string(),
+            html_url: Some("https://github.com/Jack-Gallagher/KuroCat-Mando/releases/tag/v5.2.5-mando.2".to_string()),
+            changelog_url: None,
+            body: None,
+            highlights: Vec::new(),
+            assets: vec![GhAsset {
+                name: "KuroCat-Mando-v5.2.5-mando.2-windows-x64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.2/KuroCat-Mando-v5.2.5-mando.2-windows-x64-setup.exe".to_string(),
+                mirror_urls: Vec::new(),
+                size: Some(8500000),
+                digest: None,
+            }],
+        };
+        let mut last = None;
+        let mac_pending = build_update_info_from_release(&windows_only_rel, "5.2.5-mando.1", "macos-app");
+        assert!(mac_pending.has_update);
+        assert!(mac_pending.download_url.is_none());
+        assert!(!should_notify_background_update_info(&mut last, &mac_pending));
+        assert!(last.is_none(), "pending asset must not mark version as notified");
+
+        let win_ready = build_update_info_from_release(&windows_only_rel, "5.2.5-mando.1", "windows-nsis");
+        assert!(should_notify_background_update_info(&mut last, &win_ready));
+        assert!(!should_notify_background_update_info(&mut last, &win_ready));
+    }
+
+    #[test]
+    fn collect_install_download_candidates_filters_foreign_urls_and_synthesizes_mando_url() {
         let info: UpdateInfo = serde_json::from_str(
             r#"{
-                "currentVersion": "5.2.2",
-                "latestVersion": "5.2.3",
+                "currentVersion": "5.2.5-mando.1",
+                "latestVersion": "5.2.5-mando.2",
                 "hasUpdate": true,
-                "releaseUrl": "https://kurocat.org/",
-                "assetName": "KuroCat-5.2.3-x64-setup.exe",
-                "downloadUrl": "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "releaseUrl": "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/tag/v5.2.5-mando.2",
+                "assetName": "KuroCat-Mando-v5.2.5-mando.2-windows-x64-setup.exe",
+                "downloadUrl": "https://kurocat.org/releases/v5.2.5/KuroCat-5.2.5-x64-setup.exe",
                 "assetSha256": null,
                 "assetSize": null,
                 "installKind": "windows-nsis",
@@ -2976,73 +3082,19 @@ mod tests {
         assert_eq!(
             urls,
             vec![
-                "https://kurocat.org/releases/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                "https://cnb.cool/kurocat/KuroCat/-/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
-                "https://github.com/qianyiai/KuroCat/releases/download/v5.2.3/KuroCat-5.2.3-x64-setup.exe",
+                "https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download/v5.2.5-mando.2/KuroCat-Mando-v5.2.5-mando.2-windows-x64-setup.exe",
             ]
         );
-        assert_eq!(describe_mirror_label(&urls[0]), "官方主线路");
-        assert_eq!(describe_mirror_label(&urls[1]), "国内加速镜像 (CNB)");
-        assert_eq!(describe_mirror_label(&urls[2]), "GitHub 备用源");
     }
 
     #[test]
-    #[ignore = "requires live internet access to official & CNB mirrors"]
-    fn live_check_latest_update_uses_native_http() {
-        let info = check_latest_update().expect("native WinHTTP release check should succeed");
+    #[ignore = "requires live internet access to Jack-Gallagher/KuroCat-Mando GitHub Releases"]
+    fn live_check_latest_update_uses_mando_repo() {
+        let info = check_latest_update().expect("Mando release check should succeed");
         assert!(!info.latest_version.is_empty());
-        assert!(info.download_url.is_some());
-        assert!(
-            info.download_urls.len() >= 2,
-            "expected multi-mirror download candidates, got {:?}",
-            info.download_urls
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires live internet access to CNB mirror"]
-    fn live_windows_mirror_failover_downloads_from_cnb_and_verifies_sha256() {
-        // 1. Verify CNB raw latest.json works directly with NO_PROXY
-        let mut raw = Vec::new();
-        winhttp_client::get_stream_with_mode(
-            CNB_API_LATEST,
-            &user_agent_value(),
-            Some("Accept: application/json\r\nCache-Control: no-cache\r\n"),
-            winhttp_client::Timeouts {
-                resolve_ms: 3_000,
-                connect_ms: 3_000,
-                send_ms: 5_000,
-                receive_ms: 5_000,
-            },
-            winhttp_client::ProxyMode::Direct,
-            |chunk| {
-                raw.extend_from_slice(chunk);
-                Ok(())
-            },
-        )
-        .expect("CNB raw latest.json direct fetch should succeed");
-        let rel: GhRelease = serde_json::from_slice(&raw).expect("parse live CNB latest.json");
-        let info = build_update_info_from_release(&rel, "0.0.1", "windows-nsis");
-        let cnb_url = info
-            .download_urls
-            .iter()
-            .find(|u| u.starts_with("https://cnb.cool/"))
-            .cloned()
-            .expect("CNB release URL should be present");
-
-        // 2. Simulate dead primary (127.0.0.1:1) -> automatic failover to live CNB + SHA-256 verify
-        let dest = std::env::temp_dir().join("kurocat-test-cnb-failover.exe");
-        let _ = std::fs::remove_file(&dest);
-        let candidates = vec![
-            "https://127.0.0.1:1/unreachable-primary.exe".to_string(),
-            cnb_url.clone(),
-        ];
-        let used = download_with_mirrors_windows(None, &info, &candidates, &dest)
-            .expect("should seamlessly fail over from dead primary to CNB");
-        assert_eq!(used, cnb_url);
-        let meta = std::fs::metadata(&dest).expect("downloaded file exists");
-        assert!(meta.len() > 1_000_000, "installer size looks valid: {}", meta.len());
-        let _ = std::fs::remove_file(&dest);
+        assert!(info.release_url.starts_with("https://github.com/Jack-Gallagher/KuroCat-Mando/"));
+        if let Some(url) = info.download_url.as_deref() {
+            assert!(url.starts_with("https://github.com/Jack-Gallagher/KuroCat-Mando/releases/download/"));
+        }
     }
 }

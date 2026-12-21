@@ -1,4 +1,28 @@
+fn resolve_mando_app_version() -> String {
+    if let Ok(raw) = std::env::var("KUROCAT_MANDO_VERSION") {
+        let clean = raw.trim().trim_start_matches(['v', 'V']);
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["describe", "--tags", "--exact-match"])
+        .output()
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let clean = raw.trim().trim_start_matches(['v', 'V']);
+            if clean.starts_with(|c: char| c.is_ascii_digit()) {
+                return clean.to_string();
+            }
+        }
+    }
+    std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string())
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=KUROCAT_MANDO_VERSION");
+    println!("cargo:rustc-env=KUROCAT_MANDO_APP_VERSION={}", resolve_mando_app_version());
     println!("cargo:rerun-if-env-changed=KUROCAT_YY_THUNKS_OBJ");
     println!("cargo:rerun-if-env-changed=KUROCAT_VC_LTL_LIB");
     println!("cargo:rerun-if-env-changed=KUROCAT_WIN7_OLE32_SHIM_OBJ");
